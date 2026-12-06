@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -596,6 +597,7 @@ def evaluate_condition(name, pipeline, encoder, loader, records, target_cache,
 
     with torch.inference_mode():
         progress = 0
+        start = time.monotonic()
         for batch in loader:
             sample_id = batch["sample_id"][0]
             key = (name, sample_id)
@@ -774,7 +776,10 @@ def evaluate_condition(name, pipeline, encoder, loader, records, target_cache,
             if not row["error"]:
                 completed.add(key)
             progress += 1
-            print(f"{name}: {progress}/{remaining} new samples", flush=True)
+            elapsed = time.monotonic() - start
+            eta = elapsed / progress * (remaining - progress)
+            print(f"{name}: {progress}/{remaining} new samples, {elapsed / progress:.1f} s/sample, "
+                  f"elapsed {timedelta(seconds=round(elapsed))}, ETA {timedelta(seconds=round(eta))}", flush=True)
     return rows
 
 
@@ -1172,7 +1177,8 @@ def main():
             )
 
     pipeline_config_data = previous_config.get("pipeline_config")
-    for name, checkpoint_path in [("official", None), *requested.items()]:
+    runs = [("official", None), *requested.items()]
+    for run_index, (name, checkpoint_path) in enumerate(runs, 1):
         conditions = ["official", "decoded_gt"] if checkpoint_path is None else [name]
         if all((condition, sample) in completed for condition in conditions for sample in local_sample_ids):
             print(f"{name}: all local samples already complete; skipping pipeline", flush=True)
@@ -1205,7 +1211,7 @@ def main():
         if missing:
             raise ValueError(f"Data for {name} is missing selected samples: {sorted(missing)[:10]}")
         loader.dataset.records = [run_records[sample_id] for sample_id in local_sample_ids]
-        print(f"loading fresh pipeline for {name}", flush=True)
+        print(f"run {run_index}/{len(runs)}: loading fresh pipeline for {name}", flush=True)
         pipeline, pipeline_config = build_pipeline(args.pipeline_config, args.device)
         pipeline_config_data = OmegaConf.to_container(pipeline_config, resolve=True)
         pipeline.ss_generator.no_shortcut = True
