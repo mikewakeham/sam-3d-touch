@@ -561,6 +561,7 @@ def prepare_batch(
             _, joint_shift, joint_scale = TouchEncoder.normalize_points_for_vecsetx(touch_xyz, touch_mask)
             hand_xyz = (hand_xyz - joint_shift[:, None]) * joint_scale[:, None]
     elif use_hand:
+        # TODO: old hand path (own-box normalization, default without --hand-joint-frame-scale); remove once the hand_s runs finish.
         # Saved joint hand inputs, checked against this batch's preprocessing as the joint touch inputs are.
         for key in ('pointmap_scale', 'pointmap_shift'):
             if not torch.allclose(batch['hand_joint_' + key].to(inputs[key]), inputs[key], atol=1e-5, rtol=1e-5):

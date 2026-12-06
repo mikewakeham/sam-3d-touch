@@ -382,7 +382,10 @@ def process_object(task):
     od = out_root / oid
     if (od / ("candidates.npz" if args.view_stats_only else "views.json")).exists():
         return dict(uid=uid, object_id=oid, status="already done")
-    rng = np.random.RandomState([args.seed, int(uid[:8], 16)])
+    # Objaverse uids are hex; other stems (e.g. Toys4k submarine_003) are seeded from their sha256 instead.
+    import hashlib
+    uid_seed = uid[:8] if re.fullmatch(r"[0-9a-fA-F]{8}", uid[:8]) else hashlib.sha256(uid.encode()).hexdigest()[:8]
+    rng = np.random.RandomState([args.seed, int(uid_seed, 16)])
     z = np.load(Path(args.grasp_dir) / "grasps" / f"{uid}.npz", allow_pickle=True)
     loaded = np.load(s1_dir / "loaded_mesh.npz")
     s_r, off_r = render_transform(loaded["vertices"])
