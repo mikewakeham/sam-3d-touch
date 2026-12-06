@@ -24,7 +24,7 @@ if [ "$#" -eq 0 ]; then echo "Provide run dirs to evaluate" >&2; exit 1; fi
   --data-root /n/lab_storage/qianqian_lab/Lab/mwakeham/datasets/objaverse_oa/sam3d_32views_grasp \
   --pipeline-config checkpoints/hf/pipeline.yaml \
   --selection-data-config configs/data_objaverse_oa_32views_grasp_contact_camframe.yaml \
-  --output-dir "experiments/hand_contact/outputs/$name" \
+  --output-dir "/n/lab_storage/qianqian_lab/Lab/mwakeham/experiments/hand_contact/$name" \
   --max-samples 0 \
   --views-per-object 16 \
   --stage1-only \

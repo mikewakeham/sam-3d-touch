@@ -1110,9 +1110,12 @@ def main():
                     if entry.get("metadata") is not None}
     if rank == 0:
         views_dir = args.output_dir / "selected_views"
-        views_dir.mkdir(parents=True, exist_ok=True)
         for record, details in zip(selected, selection_details):
             source = loader.dataset.resolve_path(record["image_path"])
+            if args.stage1_only:  # no copies: point at the dataset image
+                details["image_path"] = str(source)
+                continue
+            views_dir.mkdir(parents=True, exist_ok=True)
             destination = views_dir / f"{safe_name(record['sample_id'])}{source.suffix}"
             if not destination.exists():
                 shutil.copy2(source, destination)

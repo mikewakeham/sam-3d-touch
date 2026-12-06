@@ -20,7 +20,7 @@ name=${1:?Specify the evaluate_stage1.sh output name}
 shift
 python=/n/holylabs/qianqian_lab/Lab/mwakeham/.conda/envs/sam3d-objects/bin/python
 data_root=/n/lab_storage/qianqian_lab/Lab/mwakeham/datasets/objaverse_oa/sam3d_32views_grasp
-eval_dir=outputs/$name
+eval_dir=/n/lab_storage/qianqian_lab/Lab/mwakeham/experiments/hand_contact/$name
 $python test_experiment.py --data-root "$data_root" --eval-dir "$eval_dir"
 $python analyze.py --data-root "$data_root" --eval-dir "$eval_dir" --workers "$SLURM_CPUS_PER_TASK" "$@"
 for results in "$eval_dir"/hand_contact_analysis/radius*; do
