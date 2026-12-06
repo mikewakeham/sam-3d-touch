@@ -128,7 +128,12 @@ def parse_args():
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/evaluation"))
     parser.add_argument("--split", default="val")
     parser.add_argument("--selection", choices=["random", "hidden"], default="random")
-    parser.add_argument("--max-samples", type=int, default=50, help="Objects, one view each; 0 selects all")
+    parser.add_argument("--max-samples", type=int, default=50,
+                        help="Objects, --views-per-object views each; 0 selects all")
+    parser.add_argument("--views-per-object", type=int, default=1,
+                        help="Distinct views per object (all of them if an object has fewer)")
+    parser.add_argument("--stage1-only", action="store_true",
+                        help="Save stage1.npz only: no Stage 2, mesh metrics or pose scoring")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--metric-workers", type=int, default=0)
@@ -228,7 +233,7 @@ def hidden_fraction(record, dataset, data_config):
     return float(np.mean(visibility == 0))
 
 
-def select_records(dataset, data_config, max_samples, seed, selection):
+def select_records(dataset, data_config, max_samples, seed, selection, views_per_object=1):
     from tqdm.auto import tqdm
 
     records_by_object = {}
@@ -251,20 +256,24 @@ def select_records(dataset, data_config, max_samples, seed, selection):
     for object_id in iterator:
         views = sorted(records_by_object[object_id], key=lambda record: record["sample_id"])
         if selection == "random":
-            record = random.Random(stable_seed(seed, object_id)).choice(views)
-            score = None
+            view_rng = random.Random(stable_seed(seed, object_id))
+            first = view_rng.choice(views)
+            others = [view for view in views if view is not first]
+            chosen = [(None, first), *((None, view) for view in view_rng.sample(
+                others, min(views_per_object - 1, len(others))))]
         else:
             scores = [(hidden_fraction(view, dataset, data_config), view) for view in views]
-            score, record = max(scores, key=lambda item: item[0])
-        selected.append(record)
-        item = {
-            "sample_id": record["sample_id"],
-            "object_id": record["object_id"],
-            "view_id": record["view_id"],
-        }
-        if score is not None:
-            item["hidden_fraction"] = score
-        details.append(item)
+            chosen = sorted(scores, key=lambda item: -item[0])[:views_per_object]
+        for score, record in chosen:
+            selected.append(record)
+            item = {
+                "sample_id": record["sample_id"],
+                "object_id": record["object_id"],
+                "view_id": record["view_id"],
+            }
+            if score is not None:
+                item["hidden_fraction"] = score
+            details.append(item)
     return selected, details
 
 
@@ -516,16 +525,17 @@ def write_metrics(path, rows):
     temporary.replace(path)
 
 
-def merged_metrics(sources, output_dir):
+def merged_metrics(sources, output_dir, stage1_only=False):
+    complete = lambda row: artifacts_complete(row, output_dir, stage1_only)  # noqa: E731
     rows = {}
     for source in sources:
         for row in load_metrics(source):
             key = (row["condition"], row["sample_id"])
             # An interrupted retry/shard must not displace an intact success.
-            if key not in rows or artifacts_complete(row, output_dir) or not artifacts_complete(rows[key], output_dir):
+            if key not in rows or complete(row) or not complete(rows[key]):
                 # Old shards can survive a restart with a different GPU count.
                 # Do not let one erase derived metrics computed by the new owner.
-                if key in rows and artifacts_complete(rows[key], output_dir) and artifacts_complete(row, output_dir):
+                if key in rows and complete(rows[key]) and complete(row):
                     for metric in ("stage1_aligned_chamfer", "stage1_aligned_voxel_iou_64", "stage1_downsample_factor"):
                         previous = rows[key].get(metric)
                         current = row.get(metric)
@@ -535,6 +545,34 @@ def merged_metrics(sources, output_dir):
                             row[metric] = previous
                 rows[key] = row
     return rows
+
+
+def unscored_row(name, sample_id, record, dataset, output_dir, target, stage1_path, error):
+    """A metrics row without Stage-2 results: a failed sample, or every sample with --stage1-only."""
+    return {
+        "condition": name,
+        "sample_id": sample_id,
+        "object_id": record["object_id"],
+        "view_id": record["view_id"],
+        "image_path": str(dataset.resolve_path(record["image_path"])),
+        "stage1_path": relative(stage1_path, output_dir) if stage1_path is not None else "",
+        "slat_path": "",
+        "mesh_aligned_path": "",
+        "alignment_path": "",
+        "target_mesh_path": relative(target["mesh_path"], output_dir) if target else "",
+        "target_points_path": relative(target["points_path"], output_dir) if target else "",
+        "fscore_0.01": np.nan,
+        "f_precision_0.01": np.nan,
+        "f_recall_0.01": np.nan,
+        "voxel_iou_64": np.nan,
+        "chamfer": np.nan,
+        "normal_consistency": np.nan,
+        "emd": np.nan,
+        "icp_error": np.nan,
+        "icp_fitness": np.nan,
+        "icp_inlier_rmse": np.nan,
+        "error": error,
+    }
 
 
 def evaluate_condition(name, pipeline, encoder, loader, records, target_cache,
@@ -590,7 +628,7 @@ def evaluate_condition(name, pipeline, encoder, loader, records, target_cache,
                     inputs = prepared[-1]
                     if use_hand:
                         hand_xyz, hand_mask = prepared[5:7]
-                stage2_inputs = preprocess_stage2(pipeline, batch["image"])
+                stage2_inputs = None if args.stage1_only else preprocess_stage2(pipeline, batch["image"])
                 torch.manual_seed(seed)
                 with torch.autocast(
                     device_type=torch.device(args.device).type,
@@ -643,106 +681,90 @@ def evaluate_condition(name, pipeline, encoder, loader, records, target_cache,
                 stage1_payload = (prediction, predicted_voxels[0], target_voxels[0],
                                   coords_original, coords, downsample_factor, touch_centers, joint_input)
 
-                if not use_gt_latent:
-                    pose_path = args.output_dir / "artifacts" / safe_name(name) / safe_name(sample_id) / "pose.npz"
-                    try:
-                        save_pose(pose_path, pipeline, outputs, inputs, downsample_factor,
-                                  loader.dataset.resolve_path(record["camera_path"]),
-                                  target_path=(loader.dataset.resolve_path(record["target_path"])
-                                               if loader.dataset.target_frame == "camera" else None))
-                    except Exception as error:
-                        pose_fields["pose_error"] = f"{type(error).__name__}: {error}"
-                    if pose_path.is_file():
-                        pose_fields["pose_path"] = relative(pose_path, args.output_dir)
+                if args.stage1_only:
+                    stage1_path = save_stage1_artifact(args.output_dir, name, sample_id, *stage1_payload)
+                    row = unscored_row(name, sample_id, record, loader.dataset, args.output_dir,
+                                       target_cache.get(record["object_id"]), stage1_path, "")
+                else:
+                    if not use_gt_latent:
+                        pose_path = args.output_dir / "artifacts" / safe_name(name) / safe_name(sample_id) / "pose.npz"
+                        try:
+                            save_pose(pose_path, pipeline, outputs, inputs, downsample_factor,
+                                      loader.dataset.resolve_path(record["camera_path"]),
+                                      target_path=(loader.dataset.resolve_path(record["target_path"])
+                                                   if loader.dataset.target_frame == "camera" else None))
+                        except Exception as error:
+                            pose_fields["pose_error"] = f"{type(error).__name__}: {error}"
+                        if pose_path.is_file():
+                            pose_fields["pose_path"] = relative(pose_path, args.output_dir)
 
-                torch.manual_seed(seed + 1_000_000)
-                slat = pipeline.sample_slat(
-                    stage2_inputs, coords,
-                    inference_steps=args.stage2_inference_steps,
-                    use_distillation=False,
-                )
-                result = pipeline.decode_slat(slat, ["mesh"])["mesh"][0]
-                if not result.success:
-                    raise RuntimeError("Stage-2 mesh decoder returned an empty mesh")
+                    torch.manual_seed(seed + 1_000_000)
+                    slat = pipeline.sample_slat(
+                        stage2_inputs, coords,
+                        inference_steps=args.stage2_inference_steps,
+                        use_distillation=False,
+                    )
+                    result = pipeline.decode_slat(slat, ["mesh"])["mesh"][0]
+                    if not result.success:
+                        raise RuntimeError("Stage-2 mesh decoder returned an empty mesh")
 
-                raw_mesh = trimesh_from_result(result)
-                normalized_mesh, normalization = normalize_mesh(raw_mesh)
-                prediction_icp_points, _ = sample_surface(normalized_mesh, args.icp_points, seed + 1)
-                target = target_cache[record["object_id"]]
-                aligned_mesh, alignment, icp_error, icp_fitness, icp_inlier_rmse = align_mesh(
-                    normalized_mesh, target["mesh"], prediction_icp_points,
-                    target["icp_points"], args.metric_workers,
-                )
-                points, normals = sample_surface(aligned_mesh, args.surface_points, seed + 2)
-                metrics = mesh_metrics(
-                    points, normals, target["points"], target["normals"],
-                    args.emd_points, args.device, args.metric_workers,
-                )
+                    raw_mesh = trimesh_from_result(result)
+                    normalized_mesh, normalization = normalize_mesh(raw_mesh)
+                    prediction_icp_points, _ = sample_surface(normalized_mesh, args.icp_points, seed + 1)
+                    target = target_cache[record["object_id"]]
+                    aligned_mesh, alignment, icp_error, icp_fitness, icp_inlier_rmse = align_mesh(
+                        normalized_mesh, target["mesh"], prediction_icp_points,
+                        target["icp_points"], args.metric_workers,
+                    )
+                    points, normals = sample_surface(aligned_mesh, args.surface_points, seed + 2)
+                    metrics = mesh_metrics(
+                        points, normals, target["points"], target["normals"],
+                        args.emd_points, args.device, args.metric_workers,
+                    )
 
-                if not use_gt_latent and not pose_fields["pose_error"]:
-                    try:
-                        pose_fields.update(score_pose(
-                            raw_mesh, target["object_mesh"], pose_path,
-                            args.surface_points, args.icp_points, seed,
-                        ))
-                    except Exception as error:
-                        pose_fields["pose_error"] = f"{type(error).__name__}: {error}"
+                    if not use_gt_latent and not pose_fields["pose_error"]:
+                        try:
+                            pose_fields.update(score_pose(
+                                raw_mesh, target["object_mesh"], pose_path,
+                                args.surface_points, args.icp_points, seed,
+                            ))
+                        except Exception as error:
+                            pose_fields["pose_error"] = f"{type(error).__name__}: {error}"
 
-                paths = save_generated_artifacts(
-                    args.output_dir, name, sample_id, prediction, predicted_voxels[0],
-                    target_voxels[0], coords_original, coords, downsample_factor, slat,
-                    aligned_mesh, normalization, alignment,
-                    icp_error, icp_fitness, icp_inlier_rmse, points, normals,
-                    touch_centers, seed, args.save_points, joint_input=joint_input,
-                )
-                stage1_path, slat_path, aligned_path, alignment_path = paths
-                row = {
-                    "condition": name,
-                    "sample_id": sample_id,
-                    "object_id": record["object_id"],
-                    "view_id": record["view_id"],
-                    "image_path": str(loader.dataset.resolve_path(record["image_path"])),
-                    "stage1_path": relative(stage1_path, args.output_dir),
-                    "slat_path": relative(slat_path, args.output_dir),
-                    "mesh_aligned_path": relative(aligned_path, args.output_dir),
-                    "alignment_path": relative(alignment_path, args.output_dir),
-                    "target_mesh_path": relative(target["mesh_path"], args.output_dir),
-                    "target_points_path": relative(target["points_path"], args.output_dir),
-                    **metrics,
-                    "icp_error": icp_error,
-                    "icp_fitness": icp_fitness,
-                    "icp_inlier_rmse": icp_inlier_rmse,
-                    "error": "",
-                }
+                    paths = save_generated_artifacts(
+                        args.output_dir, name, sample_id, prediction, predicted_voxels[0],
+                        target_voxels[0], coords_original, coords, downsample_factor, slat,
+                        aligned_mesh, normalization, alignment,
+                        icp_error, icp_fitness, icp_inlier_rmse, points, normals,
+                        touch_centers, seed, args.save_points, joint_input=joint_input,
+                    )
+                    stage1_path, slat_path, aligned_path, alignment_path = paths
+                    row = {
+                        "condition": name,
+                        "sample_id": sample_id,
+                        "object_id": record["object_id"],
+                        "view_id": record["view_id"],
+                        "image_path": str(loader.dataset.resolve_path(record["image_path"])),
+                        "stage1_path": relative(stage1_path, args.output_dir),
+                        "slat_path": relative(slat_path, args.output_dir),
+                        "mesh_aligned_path": relative(aligned_path, args.output_dir),
+                        "alignment_path": relative(alignment_path, args.output_dir),
+                        "target_mesh_path": relative(target["mesh_path"], args.output_dir),
+                        "target_points_path": relative(target["points_path"], args.output_dir),
+                        **metrics,
+                        "icp_error": icp_error,
+                        "icp_fitness": icp_fitness,
+                        "icp_inlier_rmse": icp_inlier_rmse,
+                        "error": "",
+                    }
             except Exception as error:
                 # Reuse the normal artifact writer so successful Stage 1 remains
                 # measurable even if Stage 2 or mesh scoring fails.
                 failed_stage1 = (save_stage1_artifact(args.output_dir, name, sample_id, *stage1_payload)
                                  if stage1_payload is not None else None)
-                row = {
-                    "condition": name,
-                    "sample_id": sample_id,
-                    "object_id": record["object_id"],
-                    "view_id": record["view_id"],
-                    "image_path": str(loader.dataset.resolve_path(record["image_path"])),
-                    "stage1_path": relative(failed_stage1, args.output_dir) if failed_stage1 is not None else "",
-                    "slat_path": "",
-                    "mesh_aligned_path": "",
-                    "alignment_path": "",
-                    "target_mesh_path": relative(target_cache[record["object_id"]]["mesh_path"], args.output_dir),
-                    "target_points_path": relative(target_cache[record["object_id"]]["points_path"], args.output_dir),
-                    "fscore_0.01": np.nan,
-                    "f_precision_0.01": np.nan,
-                    "f_recall_0.01": np.nan,
-                    "voxel_iou_64": np.nan,
-                    "chamfer": np.nan,
-                    "normal_consistency": np.nan,
-                    "emd": np.nan,
-                    "icp_error": np.nan,
-                    "icp_fitness": np.nan,
-                    "icp_inlier_rmse": np.nan,
-                    "error": f"{type(error).__name__}: {error}",
-                }
+                row = unscored_row(name, sample_id, record, loader.dataset, args.output_dir,
+                                   target_cache.get(record["object_id"]), failed_stage1,
+                                   f"{type(error).__name__}: {error}")
                 print(f"{name}: {sample_id} failed: {row['error']}", flush=True)
             row.update(pose_fields)
             if pose_fields.get("pose_error"):
@@ -833,12 +855,14 @@ def summarize(rows, primary_conditions, diagnostic_conditions, no_touch, best_to
     return summary
 
 
-def artifacts_complete(row, output_dir):
+def artifacts_complete(row, output_dir, stage1_only=False):
     if row.get("error") != "":
         return False
     keys = ("stage1_path", "slat_path", "mesh_aligned_path", "alignment_path", "target_mesh_path", "target_points_path")
     if "pose_error" in row and row["condition"] != "decoded_gt" and not row["pose_error"]:
         keys += ("pose_path",)
+    if stage1_only:
+        keys = ("stage1_path",)
     return all(row.get(key) and (output_dir / row[key]).is_file()
                and (output_dir / row[key]).stat().st_size > 0 for key in keys)
 
@@ -963,6 +987,10 @@ def validate_resume(args, checkpoints, selection_data, selected, previous_config
         "stage2_inference_steps", "surface_points", "icp_points", "emd_points", "save_points", "no_amp",
     )}
     settings["pose_metrics"] = True
+    if args.views_per_object != 1:
+        settings["views_per_object"] = args.views_per_object
+    if args.stage1_only:
+        settings["stage1_only"] = True
     settings["pose_head_metrics_version"] = 1
     settings["data_override"] = file_identity(args.data_config) if args.data_config else None
     settings["pipeline"] = file_identity(args.pipeline_config)
@@ -997,7 +1025,8 @@ def main():
     from train import checkpoint_train_scope, configure_encoder_data
 
     checkpoints = args.checkpoints or [directory / "best.pt" for directory in args.run_dirs]
-    if min(args.surface_points, args.icp_points, args.save_points) < 1 or args.emd_points < 0 or args.max_samples < 0:
+    if (min(args.surface_points, args.icp_points, args.save_points, args.views_per_object) < 1
+            or args.emd_points < 0 or args.max_samples < 0):
         raise ValueError("Invalid sample counts")
     if args.batch_size != 1:
         raise ValueError("Full Stage-2 mesh evaluation currently requires --batch-size 1")
@@ -1048,13 +1077,15 @@ def main():
     selected_objects = (
         min(args.max_samples, available_objects) if args.max_samples else available_objects
     )
-    view_selection = "one random view" if args.selection == "random" else "the most-hidden view"
+    view_selection = (f"up to {args.views_per_object} " if args.views_per_object > 1 else "one ") + (
+        "random view(s)" if args.selection == "random" else "most-hidden view(s)")
     print(
         f"uniformly selecting {selected_objects} of {available_objects} objects and "
         f"{view_selection} per object with seed {args.selection_seed}", flush=True,
     )
     selected, selection_details = select_records(
-        loader.dataset, selection_data, args.max_samples, args.selection_seed, args.selection
+        loader.dataset, selection_data, args.max_samples, args.selection_seed, args.selection,
+        args.views_per_object,
     )
     if not selected:
         raise ValueError("No samples selected")
@@ -1111,8 +1142,9 @@ def main():
         args.output_dir / f"metrics_rank{rank}.tmp.csv" if distributed else metrics_path
     )
     metric_sources = [metrics_path, *sorted(args.output_dir.glob("metrics_rank*.csv"))]
-    rows_by_key = merged_metrics(metric_sources, args.output_dir)
-    completed = {key for key, row in rows_by_key.items() if artifacts_complete(row, args.output_dir)}
+    rows_by_key = merged_metrics(metric_sources, args.output_dir, args.stage1_only)
+    completed = {key for key, row in rows_by_key.items()
+                 if artifacts_complete(row, args.output_dir, args.stage1_only)}
     if rows_by_key:
         print(f"resume: found {len(completed)} completed evaluations", flush=True)
     if distributed:
@@ -1129,7 +1161,7 @@ def main():
                        if any((name, sample) not in completed for name in requested_conditions)}
     target_cache = {}
     for record in selected:
-        if record["sample_id"] in pending_samples:
+        if record["sample_id"] in pending_samples and not args.stage1_only:
             target_cache[record["object_id"]] = load_target_mesh(
                 record, loader.dataset, args.output_dir,
                 args.surface_points, args.icp_points, args.save_points,
@@ -1202,7 +1234,8 @@ def main():
         row for row in rows_by_key.values()
         if row["condition"] in active_conditions and row["sample_id"] in local_sample_ids
     ]
-    add_stage1_metrics(local_rows, args.output_dir, args.metric_workers)
+    if not args.stage1_only:
+        add_stage1_metrics(local_rows, args.output_dir, args.metric_workers)
     write_metrics(rank_metrics_path, local_rows)
 
     if distributed:
@@ -1214,7 +1247,7 @@ def main():
             torch.distributed.destroy_process_group()
             return
         rows_by_key = merged_metrics(
-            [metrics_path, *sorted(args.output_dir.glob("metrics_rank*.csv"))], args.output_dir
+            [metrics_path, *sorted(args.output_dir.glob("metrics_rank*.csv"))], args.output_dir, args.stage1_only
         )
 
     rows = [
@@ -1253,11 +1286,11 @@ def main():
         },
         "selected_objects": len(all_sample_ids),
         "selection": {
-            "one_view_per_object": True,
+            "views_per_object": args.views_per_object,
             "mode": args.selection,
             "method": "uniform objects without replacement, then " + (
-                "one uniform view per object" if args.selection == "random"
-                else "the view with the largest hidden fraction per object"
+                "distinct uniform views per object" if args.selection == "random"
+                else "the views with the largest hidden fraction per object"
             ),
             "seed": args.selection_seed,
         },
