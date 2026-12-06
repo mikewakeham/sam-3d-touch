@@ -76,6 +76,8 @@ def parse_args():
     parser.add_argument("--joint-pointmap", action="store_true")
     parser.add_argument("--hand-points", action="store_true",
                         help="Also condition on the settled hand's surface points (make_hand_points.py joint inputs)")
+    parser.add_argument("--hand-joint-frame-scale", type=float, default=None,
+                        help="Hand mesh points only, in the touch joint cloud's VecSetX frame divided by this factor")
     parser.add_argument("--touch-position", dest="no_touch_position", action="store_false",
                         help="Enable touch position embeddings (disabled by default)")
     parser.set_defaults(no_touch_position=True)
@@ -547,7 +549,18 @@ def prepare_batch(
                 touch_xyz = torch.cat((touch_xyz, normals), dim=-1)
 
     hand_xyz = hand_mask = None
-    if use_hand:
+    if use_hand and 'hand_points_camera' in batch:
+        # Hand mesh points moved into the touch joint cloud's VecSetX frame (same shift and scale as that cloud).
+        if not (joint_pointmap and fixed_joint_patches and 'joint_xyz' in batch):
+            raise ValueError('The hand joint frame needs the saved touch joint inputs')
+        from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
+        with torch.no_grad():
+            hand_xyz = batch['hand_points_camera'].to(device, non_blocking=True)
+            hand_mask = torch.ones(hand_xyz.shape[:2], dtype=torch.bool, device=device)
+            hand_xyz = normalize_touch_to_pointmap_frame(hand_xyz, hand_mask, inputs, pipeline.ss_preprocessor)
+            _, joint_shift, joint_scale = TouchEncoder.normalize_points_for_vecsetx(touch_xyz, touch_mask)
+            hand_xyz = (hand_xyz - joint_shift[:, None]) * joint_scale[:, None]
+    elif use_hand:
         # Saved joint hand inputs, checked against this batch's preprocessing as the joint touch inputs are.
         for key in ('pointmap_scale', 'pointmap_shift'):
             if not torch.allclose(batch['hand_joint_' + key].to(inputs[key]), inputs[key], atol=1e-5, rtol=1e-5):
@@ -1239,6 +1252,8 @@ def main():
         raise ValueError("--joint-pointmap cannot be used with --no-touch")
     if args.hand_points and not args.joint_pointmap:
         raise ValueError("--hand-points requires --joint-pointmap")
+    if args.hand_joint_frame_scale is not None and (not args.hand_points or args.no_touch):
+        raise ValueError("--hand-joint-frame-scale requires --hand-points with touch")
 
     train_pose = args.train_scope == "shape_pose_cross_attention"
     if args.init_pose_from_shape and not train_pose:
@@ -1279,6 +1294,7 @@ def main():
         joint_pointmap=args.joint_pointmap,
         include_pose_targets=train_pose,
         include_hand=args.hand_points,
+        hand_joint_frame=args.hand_joint_frame_scale is not None,
     )
     if len(train_loader) == 0:
         raise ValueError("Training loader has no batches")
@@ -1294,13 +1310,14 @@ def main():
         joint_pointmap=args.joint_pointmap,
         include_pose_targets=train_pose,
         include_hand=args.hand_points,
+        hand_joint_frame=args.hand_joint_frame_scale is not None,
     )
 
     pipeline = build_stage1_pipeline(
         args.pipeline_config, device, no_pointmap=args.no_pointmap, no_visual=args.no_visual,
         train_scope=args.train_scope,
     )
-    def make_point_encoder():
+    def make_point_encoder(fixed_frame_scale=None):
         from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
         return TouchEncoder(
             encoder_name=args.point_encoder,
@@ -1310,11 +1327,12 @@ def main():
             use_learn=args.vecsetx_learn,
             use_position=not args.no_touch_position,
             position_scale="log",
+            fixed_frame_scale=fixed_frame_scale,
         ).to(device)
 
     touch_encoder = make_point_encoder() if not args.no_touch else None
     # The hand branch is a second, separate copy of the touch encoder (same arguments, its own weights).
-    hand_encoder = make_point_encoder() if args.hand_points else None
+    hand_encoder = make_point_encoder(args.hand_joint_frame_scale) if args.hand_points else None
 
     model = TouchTrainingModel(
         pipeline.ss_generator, touch_encoder, args.no_pointmap,
