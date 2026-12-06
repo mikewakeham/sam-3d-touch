@@ -90,8 +90,9 @@ for sample_id in sample_ids:
               f"{blob.sum()} injected")
         check("they are all extra voxels, in the hand or contact regions",
               injected["extra_hand_only"] + injected["extra_contact"] == blob.sum() and injected["extra_far"] == 0)
-        check("carving them out restores F-score 1", injected["carved_fscore"] == 1 and injected["fscore"] < 1,
-              f"F {injected['fscore']:.4f} -> carved {injected['carved_fscore']:.4f}")
+        check("carving them out gives the same scores as carving the target alone",
+              injected["fscore"] < 1 and all(injected[k] == exact[k] for k in ("carved_fscore", "carved_chamfer")),
+              f"F {injected['fscore']:.4f} -> carved {injected['carved_fscore']:.4f}, target carved {exact['carved_fscore']:.4f}")
         # Per finger: put the blob in one finger only; that finger, and only it, becomes pierced.
         finger = blob & (sample["hand_finger"] == np.bincount(sample["hand_finger"][blob]).argmax())
         one = hand_penetration(target | finger, sample, margin)

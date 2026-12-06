@@ -22,7 +22,7 @@ python=/n/holylabs/qianqian_lab/Lab/mwakeham/.conda/envs/sam3d-objects/bin/pytho
 data_root=/n/lab_storage/qianqian_lab/Lab/mwakeham/datasets/objaverse_oa/sam3d_32views_grasp
 eval_dir=/n/lab_storage/qianqian_lab/Lab/mwakeham/experiments/hand_contact/$name
 $python test_experiment.py --data-root "$data_root" --eval-dir "$eval_dir"
-$python analyze.py --data-root "$data_root" --eval-dir "$eval_dir" --workers "$SLURM_CPUS_PER_TASK" "$@"
-for results in "$eval_dir"/hand_contact_analysis/radius*; do
+$python analyze.py --data-root "$data_root" --eval-dir "$eval_dir" --output-dir "outputs/$name" --workers "$SLURM_CPUS_PER_TASK" "$@"
+for results in outputs/"$name"/radius*; do
   $python figures.py --data-root "$data_root" --results "$results"
 done
