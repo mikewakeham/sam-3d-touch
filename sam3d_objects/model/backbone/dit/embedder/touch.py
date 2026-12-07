@@ -41,7 +41,7 @@ VECSETX_ENCODE_PARAMETER_PREFIXES = (
 )
 
 def checkpoint_encoder_config(config, state_dict, prefix):
-    """A saved encoder config without the removed position-embedding fields; refuses checkpoints that used it."""
+    """A saved encoder config without removed fields; refuses checkpoints that used a removed option."""
     if config is None:
         return None
     config = dict(config)
@@ -50,6 +50,9 @@ def checkpoint_encoder_config(config, state_dict, prefix):
     config.pop("position_scale", None)
     if used:
         raise ValueError("Checkpoint uses the removed touch position embedding")
+    if config.get("fixed_frame_scale") is not None:
+        raise ValueError("Checkpoint uses the removed fixed-scale hand frame")
+    config.pop("fixed_frame_scale", None)
     return config
 
 
@@ -62,7 +65,6 @@ class TouchEncoder(nn.Module):
         use_learn=False,
         pretrained=True,
         encoder_checkpoint=None,
-        fixed_frame_scale=None,
     ):
         super().__init__()
 
@@ -77,8 +79,6 @@ class TouchEncoder(nn.Module):
         self.pretrained = bool(pretrained)
         self.requires_normals = encoder_name != "vecsetx"
         self.encoder_checkpoint = str(encoder_checkpoint) if encoder_checkpoint is not None else None
-        # Points arrive already in another cloud's VecSetX frame; only divide by this constant.
-        self.fixed_frame_scale = float(fixed_frame_scale) if fixed_frame_scale is not None else None
         if not self.pretrained and (not trainable or self.use_learn):
             raise ValueError("Scratch initialization requires a trainable encoder without frozen decoder features")
         if self.requires_normals and self.use_learn:
@@ -154,8 +154,6 @@ class TouchEncoder(nn.Module):
             config["pretrained"] = False
         if self.encoder_checkpoint is not None:
             config["encoder_checkpoint"] = self.encoder_checkpoint
-        if self.fixed_frame_scale is not None:
-            config["fixed_frame_scale"] = self.fixed_frame_scale
         return config
 
     def forward(self, points, point_mask=None):
@@ -215,12 +213,7 @@ class TouchEncoder(nn.Module):
         if (lengths == 0).any():
             raise ValueError("Point cloud contains no valid points")
 
-        if self.fixed_frame_scale is None:
-            points, shifts, scales = self.normalize_points_for_vecsetx(points, point_mask)
-        else:
-            points = torch.where(point_mask[..., None], points / self.fixed_frame_scale, torch.zeros_like(points))
-            shifts = points.new_zeros(batch_size, 3)
-            scales = points.new_ones(batch_size, 1)
+        points, shifts, scales = self.normalize_points_for_vecsetx(points, point_mask)
 
         if self.num_points is None or point_count == self.num_points:
             return points, point_mask, shifts, scales

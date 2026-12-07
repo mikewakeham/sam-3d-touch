@@ -1200,7 +1200,6 @@ def main():
             oracle_point_frame=conditioning["oracle_point_frame"],
             joint_pointmap=conditioning.get('joint_pointmap_points') == 1024,
             include_hand=use_hand,
-            hand_joint_frame=use_hand and checkpoint["hand_config"].get("fixed_frame_scale") is not None,
         )
         run_records = {record["sample_id"]: record for record in loader.dataset.records}
         missing = set(local_sample_ids) - run_records.keys()
