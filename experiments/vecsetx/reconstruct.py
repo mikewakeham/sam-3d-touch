@@ -279,7 +279,6 @@ def main():
     touch_encoder = TouchEncoder(
         encoder_name="vecsetx",
         trainable=False,
-        use_position=False,
     ).to(device).eval()
     model = touch_encoder.encoder
     grid = None if args.skip_mesh else make_grid(args.resolution, device)

@@ -247,7 +247,6 @@ def main():
         encoder_name="vecsetx",
         output_dim=pipeline.backbone.cond_channels,
         trainable=False,
-        use_position=False,
     ).to(device).eval()
     model = touch_encoder.encoder
 

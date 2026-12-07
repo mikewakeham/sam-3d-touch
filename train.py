@@ -78,9 +78,6 @@ def parse_args():
                         help="Also condition on the settled hand's surface points (make_hand_points.py joint inputs)")
     parser.add_argument("--hand-joint-frame-scale", type=float, default=None,
                         help="Hand mesh points only, in the touch joint cloud's VecSetX frame divided by this factor")
-    parser.add_argument("--touch-position", dest="no_touch_position", action="store_false",
-                        help="Enable touch position embeddings (disabled by default)")
-    parser.set_defaults(no_touch_position=True)
     parser.add_argument(
         "--local-rank", "--local_rank", type=int,
         default=int(os.environ.get("LOCAL_RANK", -1)),
@@ -718,7 +715,6 @@ def trainable_state_dict(model):
 def touch_adapter_state_dict(model, encoder_name="touch_encoder"):
     prefixes = (
         f"{encoder_name}.output_projection.",
-        f"{encoder_name}.position_projection.",
         f"{encoder_name}.touch_embedding",
     )
     return {
@@ -766,14 +762,12 @@ def component_gradient_norms(model, include_parameters=False):
     if model.touch_encoder is not None:
         groups.update({
             "touch_output_projection": model.touch_encoder.output_projection.parameters(),
-            "touch_position_projection": model.touch_encoder.position_projection.parameters(),
             "touch_embedding": (model.touch_encoder.touch_embedding,),
             f"{model.touch_encoder.encoder_name}_encoder": model.touch_encoder.encoder.parameters(),
         })
     if model.hand_encoder is not None:
         groups.update({
             "hand_output_projection": model.hand_encoder.output_projection.parameters(),
-            "hand_position_projection": model.hand_encoder.position_projection.parameters(),
             "hand_embedding": (model.hand_encoder.touch_embedding,),
             f"hand_{model.hand_encoder.encoder_name}_encoder": model.hand_encoder.encoder.parameters(),
         })
@@ -949,8 +943,10 @@ def load_checkpoint(path, model, optimizer, mode, cross_attention_scope="kv", tr
     hand_config = (
         model.hand_encoder.get_config() if model.hand_encoder is not None else None
     )
-    if (checkpoint["mode"] != mode or checkpoint["touch_config"] != touch_config
-            or checkpoint.get("hand_config") != hand_config):
+    from sam3d_objects.model.backbone.dit.embedder.touch import checkpoint_encoder_config
+    if (checkpoint["mode"] != mode
+            or checkpoint_encoder_config(checkpoint["touch_config"], checkpoint["model"], "touch_encoder.") != touch_config
+            or checkpoint_encoder_config(checkpoint.get("hand_config"), checkpoint["model"], "hand_encoder.") != hand_config):
         raise ValueError("Checkpoint mode or touch/hand configuration does not match this run")
     load_trainable_state_dict(model, checkpoint["model"], shape_only=initialize)
     model.load_constant_touch(checkpoint.get("constant_touch"))
@@ -1241,8 +1237,8 @@ def main():
         not args.oracle_point_frame or args.train_vecsetx or args.vecsetx_learn
     ):
         raise ValueError("--constant-touch requires oracle full surfaces and frozen raw VecSetX features")
-    if args.oracle_point_frame and (args.no_touch or args.joint_pointmap or not args.no_touch_position):
-        raise ValueError("Oracle point frame requires touch, disabled touch position, and no joint pointmap")
+    if args.oracle_point_frame and (args.no_touch or args.joint_pointmap):
+        raise ValueError("Oracle point frame requires touch and no joint pointmap")
     # With --hand-points, the point-encoder flags configure the hand encoder too (hand-only runs use --no-touch).
     if args.no_touch and not args.hand_points and args.train_vecsetx:
         raise ValueError("--train-vecsetx cannot be used with --no-touch")
@@ -1325,8 +1321,6 @@ def main():
             trainable=args.train_vecsetx,
             pretrained=not args.vecsetx_from_scratch,
             use_learn=args.vecsetx_learn,
-            use_position=not args.no_touch_position,
-            position_scale="log",
             fixed_frame_scale=fixed_frame_scale,
         ).to(device)
 
@@ -1414,7 +1408,6 @@ def main():
         if raw_model.pose_training_config:
             print(f"pose supervision: {raw_model.pose_training_config}")
         print(f"precision: {args.precision}")
-        print(f"touch position: {touch_encoder is not None and touch_encoder.use_position}")
         if touch_encoder is not None:
             print(f"point encoder: {args.point_encoder}; pretrained={touch_encoder.pretrained}; trainable={touch_encoder.encoder_trainable}")
         print(f"hand points: {hand_encoder is not None}")

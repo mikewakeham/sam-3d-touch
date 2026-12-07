@@ -40,14 +40,25 @@ VECSETX_ENCODE_PARAMETER_PREFIXES = (
     "bottleneck.pre_bottleneck_proj.",
 )
 
+def checkpoint_encoder_config(config, state_dict, prefix):
+    """A saved encoder config without the removed position-embedding fields; refuses checkpoints that used it."""
+    if config is None:
+        return None
+    config = dict(config)
+    # get_config saved use_position only when False; early checkpoints predate the field, so check the weights.
+    used = config.pop("use_position", any(name.startswith(prefix + "position_projection.") for name in state_dict))
+    config.pop("position_scale", None)
+    if used:
+        raise ValueError("Checkpoint uses the removed touch position embedding")
+    return config
+
+
 class TouchEncoder(nn.Module):
     def __init__(
         self,
         encoder_name="vecsetx",
         output_dim=1024,
         trainable=False,
-        use_position=True,
-        position_scale="raw",
         use_learn=False,
         pretrained=True,
         encoder_checkpoint=None,
@@ -74,10 +85,6 @@ class TouchEncoder(nn.Module):
             raise ValueError("Decoder features are only supported for VecSetX")
         if self.encoder_checkpoint and not self.pretrained:
             raise ValueError("An encoder checkpoint cannot be used with random initialization")
-        self.use_position = bool(use_position)
-        self.position_scale = position_scale
-        if self.position_scale not in ("raw", "log"):
-            raise ValueError(f"Unknown position scale {self.position_scale!r}")
         self.encoder = config["constructor"]()
         self.num_points = getattr(self.encoder, "num_inputs", None)
 
@@ -102,14 +109,6 @@ class TouchEncoder(nn.Module):
                 output_dim=output_dim,
             ),
         )
-
-        self.position_projection = FeedForward(
-            dim=4,
-            hidden_dim=4 * output_dim,
-            output_dim=output_dim,
-        )
-        nn.init.zeros_(self.position_projection.w2.weight)
-        self.position_projection.requires_grad_(self.use_position)
 
         self.touch_embedding = nn.Parameter(torch.empty(1, 1, output_dim))
         nn.init.normal_(self.touch_embedding, mean=0.0, std=1.0 / output_dim**0.5)
@@ -149,10 +148,6 @@ class TouchEncoder(nn.Module):
             "output_dim": self.output_dim,
             "trainable": self.encoder_trainable,
         }
-        if not self.use_position:
-            config["use_position"] = False
-        elif self.position_scale == "log":
-            config["position_scale"] = "log"
         if self.use_learn:
             config["use_learn"] = True
         if not self.pretrained:
@@ -169,21 +164,15 @@ class TouchEncoder(nn.Module):
             raise ValueError(f"Expected points shaped [B, N, {channels}], got {tuple(points.shape)}")
 
         if self.requires_normals:
-            points, shifts, scales = self.prepare_surface(points, point_mask)
+            points, _, _ = self.prepare_surface(points, point_mask)
             with torch.set_grad_enabled(torch.is_grad_enabled() and self.encoder_trainable):
                 tokens = self.encoder.encode(points)
         else:
-            points, point_mask, shifts, scales = self.prepare_points(points, point_mask)
+            points, point_mask, _, _ = self.prepare_points(points, point_mask)
             tokens = self.encoder.encode(points, point_mask)["x"]
         if self.use_learn:
             tokens = self.encoder.learn(tokens)
         tokens = self.output_projection(tokens)
-        if self.use_position:
-            position_scale = scales.log() if self.position_scale == "log" else scales
-            position = self.position_projection(
-                torch.cat((shifts, position_scale), dim=-1)
-            )
-            tokens = tokens + position.unsqueeze(1)
         return tokens + self.touch_embedding
 
     def prepare_surface(self, surface, point_mask=None):

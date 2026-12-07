@@ -41,9 +41,9 @@ def seed_generation(seed, generator):
     generator.random_generator.manual_seed(seed)
 
 
-def touch_tokens(encoder, points, shift, scale):
+def touch_tokens(encoder, points):
     # Same encode/projection path as TouchEncoder.forward, without re-normalizing
-    # or padding a smaller cloud. All conditions keep the baseline position term.
+    # or padding a smaller cloud.
     previous_count = encoder.encoder.num_inputs
     encoder.encoder.num_inputs = points.shape[1]
     try:
@@ -52,9 +52,6 @@ def touch_tokens(encoder, points, shift, scale):
         if encoder.use_learn:
             tokens = encoder.encoder.learn(tokens)
         tokens = encoder.output_projection(tokens)
-        if encoder.use_position:
-            position_scale = scale.log() if encoder.position_scale == 'log' else scale
-            tokens = tokens + encoder.position_projection(torch.cat((shift, position_scale), dim=-1))[:, None]
         return tokens + encoder.touch_embedding
     finally:
         encoder.encoder.num_inputs = previous_count
@@ -270,7 +267,7 @@ def main():
             tokens = {}
             with torch.autocast(device.type, dtype=pipeline.shape_model_dtype, enabled=device.type == 'cuda' and not args.no_amp):
                 for count in POINTS_PER_PATCH:
-                    tokens[count] = touch_tokens(encoder, prepared[:, subset_indices(count)], shift, scale)
+                    tokens[count] = touch_tokens(encoder, prepared[:, subset_indices(count)])
                 # Confirms the unthinned path retains the checkpoint's actual conditioning.
                 torch.testing.assert_close(tokens[224], model.get_touch_tokens(touch_xyz, touch_mask), atol=1e-4, rtol=1e-4)
                 target_voxels = decode_voxels(pipeline.models['ss_decoder'], batch['target_shape'].to(device))

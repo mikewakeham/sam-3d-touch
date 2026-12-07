@@ -141,7 +141,7 @@ def main():
     torch.set_float32_matmul_precision('highest')
     device = torch.device(args.device)
     preprocessor = build_stage1_preprocessor(args.pipeline_config)
-    encoder = TouchEncoder(encoder_checkpoint=args.encoder_checkpoint, use_position=False).to(device).eval()
+    encoder = TouchEncoder(encoder_checkpoint=args.encoder_checkpoint).to(device).eval()
     encoder.requires_grad_(False)
     model = encoder.encoder
     assert model.query_type == 'learnable' and model.num_latents == 1024

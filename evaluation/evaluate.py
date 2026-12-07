@@ -66,20 +66,16 @@ def restore_run(pipeline, checkpoint, device):
 
     touch_encoder = None
     if checkpoint["touch_config"] is not None:
-        from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
+        from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder, checkpoint_encoder_config
 
-        config = dict(checkpoint["touch_config"])
-        # Early checkpoints predate the explicit use_position field.
-        config.setdefault("use_position", any(
-            name.startswith("touch_encoder.position_projection.")
-            for name in checkpoint["model"]
-        ))
+        config = checkpoint_encoder_config(checkpoint["touch_config"], checkpoint["model"], "touch_encoder.")
         touch_encoder = TouchEncoder(**config).to(device)
     hand_encoder = None
     if checkpoint.get("hand_config") is not None:
-        from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
+        from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder, checkpoint_encoder_config
 
-        hand_encoder = TouchEncoder(**checkpoint["hand_config"]).to(device)
+        config = checkpoint_encoder_config(checkpoint["hand_config"], checkpoint["model"], "hand_encoder.")
+        hand_encoder = TouchEncoder(**config).to(device)
 
     pipeline.ss_generator.requires_grad_(False)
     model = TouchTrainingModel(pipeline.ss_generator, touch_encoder, **conditioning,

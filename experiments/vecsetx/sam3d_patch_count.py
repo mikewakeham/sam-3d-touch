@@ -32,7 +32,7 @@ def subset_indices(points_per_patch, patch_count=32, *, joint_pointmap=True):
     return np.concatenate((np.arange(1024), 1024 + patches)) if joint_pointmap else patches
 
 
-def touch_tokens(encoder, points, shift, scale):
+def touch_tokens(encoder, points):
     """Use the checkpoint's encoding path without padding or re-normalizing."""
     previous_count = encoder.encoder.num_inputs
     encoder.encoder.num_inputs = points.shape[1]
@@ -42,9 +42,6 @@ def touch_tokens(encoder, points, shift, scale):
         if encoder.use_learn:
             tokens = encoder.encoder.learn(tokens)
         tokens = encoder.output_projection(tokens)
-        if encoder.use_position:
-            position_scale = scale.log() if encoder.position_scale == 'log' else scale
-            tokens = tokens + encoder.position_projection(torch.cat((shift, position_scale), dim=-1))[:, None]
         return tokens + encoder.touch_embedding
     finally:
         encoder.encoder.num_inputs = previous_count
@@ -58,13 +55,13 @@ def encode_patches(model, count, points, mask, normalization='full', joint_point
     indices = subset_indices(224 if joint_pointmap else 256, count, joint_pointmap=joint_pointmap)
     if normalization == 'retained':
         # Normalize only the actual input, without prepare_points padding/FPS.
-        prepared, shift, scale = encoder.normalize_points_for_vecsetx(points[:, indices], mask[:, indices])
-        return touch_tokens(encoder, prepared, shift, scale)
-    prepared, valid, shift, scale = encoder.prepare_points(points, mask)
+        prepared, _, _ = encoder.normalize_points_for_vecsetx(points[:, indices], mask[:, indices])
+        return touch_tokens(encoder, prepared)
+    prepared, valid, _, _ = encoder.prepare_points(points, mask)
     assert prepared.shape == (1, 8192, 3) and valid.all()
     # Normalize all 32 patches (plus pointmap for joint models) once, then subset.
     # Do not pad or resample the retained points.
-    return touch_tokens(encoder, prepared[:, indices], shift, scale)
+    return touch_tokens(encoder, prepared[:, indices])
 
 
 def check_reference(args, selected, selection_data):
