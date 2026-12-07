@@ -3,10 +3,17 @@ import torch.nn as nn
 
 from sam3d_objects.model.layers.llama3.ff import FeedForward
 
+# Zbalpha/VecSetX in the cluster's Hugging Face cache, each at the commit that added it.
+VECSETX_CHECKPOINTS = {
+    "learnable": "/n/home12/mwakeham/.cache/huggingface/hub/models--Zbalpha--VecSetX/snapshots/5fb84917189d2bee8392404f833f42ca5c067e0b/learnable_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-125.pth",
+    "point": "/n/home12/mwakeham/.cache/huggingface/hub/models--Zbalpha--VecSetX/snapshots/3f82c587b66a45b33b257be1090ea00372ae9388/point_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-110.pth",
+}
+PLACEMENTS = (None, "fourier", "raw", "global")
 
-def make_vecsetx():
+
+def make_vecsetx(query_type="learnable"):
     from .vecsetx import autoencoder as vecsetx
-    return vecsetx.learnable_vec1024x32_dim1024_depth24_nb()
+    return getattr(vecsetx, f"{query_type}_vec1024x32_dim1024_depth24_nb")()
 
 
 def make_craftsman():
@@ -56,6 +63,35 @@ def checkpoint_encoder_config(config, state_dict, prefix):
     return config
 
 
+class Placement(nn.Module):
+    """Zero-initialized MLP from a token's pointmap-frame position to an offset added to the token.
+    fourier: VecSetX PointEmbed sin/cos of position / 16 (periods 32 to 0.125) plus the position; raw: the position
+    alone (Point-MAE); global: the hand's box centre with Fourier features plus its log radius, the same for all tokens."""
+
+    def __init__(self, kind, output_dim, bands=9):
+        super().__init__()
+        from .vecsetx.utils import PointEmbed
+        self.kind = kind
+        self.embed = PointEmbed.embed
+        if kind != "raw":
+            self.register_buffer("basis", PointEmbed(hidden_dim=6 * bands).basis, persistent=False)
+        input_dim = 3 + (0 if kind == "raw" else 6 * bands) + (kind == "global")
+        self.mlp = FeedForward(dim=input_dim, hidden_dim=output_dim, output_dim=output_dim)
+        nn.init.zeros_(self.mlp.w2.weight)  # ControlNet-style: starts as exactly no change
+
+    def forward(self, positions, radius):
+        # High-frequency phases reach hundreds of radians, beyond bf16 precision.
+        with torch.autocast(positions.device.type, enabled=False):
+            positions = positions.float()
+            if self.kind == "raw":
+                return self.mlp(positions)
+            positions = positions / 16
+            features = [self.embed(positions, self.basis), positions]
+            if self.kind == "global":
+                features.append(radius.float().log())
+            return self.mlp(torch.cat(features, dim=-1))
+
+
 class TouchEncoder(nn.Module):
     def __init__(
         self,
@@ -65,6 +101,8 @@ class TouchEncoder(nn.Module):
         use_learn=False,
         pretrained=True,
         encoder_checkpoint=None,
+        query_type="learnable",
+        placement=None,
     ):
         super().__init__()
 
@@ -85,14 +123,21 @@ class TouchEncoder(nn.Module):
             raise ValueError("Decoder features are only supported for VecSetX")
         if self.encoder_checkpoint and not self.pretrained:
             raise ValueError("An encoder checkpoint cannot be used with random initialization")
-        self.encoder = config["constructor"]()
+        if query_type not in VECSETX_CHECKPOINTS or placement not in PLACEMENTS:
+            raise ValueError(f"Unknown query type {query_type!r} or placement {placement!r}")
+        if (query_type == "point" or placement is not None) and (encoder_name != "vecsetx" or self.use_learn):
+            raise ValueError("Point queries and placement are only supported for VecSetX encoder features")
+        if placement in ("fourier", "raw") and query_type != "point":
+            raise ValueError("Per-token placement needs point queries, whose seeds give each token a position")
+        self.query_type = query_type
+        self.encoder = make_vecsetx(query_type) if encoder_name == "vecsetx" else config["constructor"]()
         self.num_points = getattr(self.encoder, "num_inputs", None)
 
         if self.pretrained and self.requires_normals:
             from .surface_encoder_utils import load_surface_encoder_weights
             load_surface_encoder_weights(self.encoder, encoder_name, self.encoder_checkpoint)
         elif self.pretrained:
-            checkpoint_path = self.encoder_checkpoint or "/n/home12/mwakeham/.cache/huggingface/hub/models--Zbalpha--VecSetX/snapshots/5fb84917189d2bee8392404f833f42ca5c067e0b/learnable_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-125.pth"
+            checkpoint_path = self.encoder_checkpoint or VECSETX_CHECKPOINTS[query_type]
             checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
             state_dict = checkpoint.get("model", checkpoint)
             self.encoder.load_state_dict(state_dict, strict=True)
@@ -112,6 +157,7 @@ class TouchEncoder(nn.Module):
 
         self.touch_embedding = nn.Parameter(torch.empty(1, 1, output_dim))
         nn.init.normal_(self.touch_embedding, mean=0.0, std=1.0 / output_dim**0.5)
+        self.placement = Placement(placement, output_dim) if placement is not None else None
 
         self.set_trainable(trainable)
 
@@ -154,9 +200,14 @@ class TouchEncoder(nn.Module):
             config["pretrained"] = False
         if self.encoder_checkpoint is not None:
             config["encoder_checkpoint"] = self.encoder_checkpoint
+        if self.query_type != "learnable":
+            config["query_type"] = self.query_type
+        if self.placement is not None:
+            config["placement"] = self.placement.kind
         return config
 
-    def forward(self, points, point_mask=None):
+    def forward(self, points, point_mask=None, placement_points=None, use_placement=True):
+        """placement_points: take the placement from this other cloud instead (validation checks)."""
         channels = 6 if self.requires_normals else 3
         if points.ndim != 3 or points.shape[-1] != channels:
             raise ValueError(f"Expected points shaped [B, N, {channels}], got {tuple(points.shape)}")
@@ -165,13 +216,43 @@ class TouchEncoder(nn.Module):
             points, _, _ = self.prepare_surface(points, point_mask)
             with torch.set_grad_enabled(torch.is_grad_enabled() and self.encoder_trainable):
                 tokens = self.encoder.encode(points)
+        elif self.query_type == "point":
+            points, point_mask, shifts, scales = self.prepare_points(points, point_mask)
+            seeds = self.sample_seeds(points, point_mask)
+            tokens = self.encode_point_queries(points, point_mask, seeds)
         else:
-            points, point_mask, _, _ = self.prepare_points(points, point_mask)
+            points, point_mask, shifts, scales = self.prepare_points(points, point_mask)
             tokens = self.encoder.encode(points, point_mask)["x"]
         if self.use_learn:
             tokens = self.encoder.learn(tokens)
-        tokens = self.output_projection(tokens)
-        return tokens + self.touch_embedding
+        tokens = self.output_projection(tokens) + self.touch_embedding
+        if self.placement is None or not use_placement:
+            return tokens
+        if placement_points is not None:
+            points, point_mask, shifts, scales = self.prepare_points(placement_points)
+            seeds = self.sample_seeds(points, point_mask) if self.placement.kind != "global" else None
+        # Undo the VecSetX normalization: seeds (or the box centre) back in the input frame.
+        if self.placement.kind == "global":
+            positions = shifts[:, None]
+        else:
+            positions = seeds / scales[:, None] + shifts[:, None]
+        return tokens + self.placement(positions, 1 / scales[:, None])
+
+    def sample_seeds(self, points, point_mask):
+        """VecSetX point queries: farthest-point seeds of the normalized cloud, random start only in training (as
+        VecSetX's own subsample), and limited to each cloud's valid points."""
+        from pytorch3d.ops import sample_farthest_points
+        seeds, _ = sample_farthest_points(points, lengths=point_mask.sum(dim=1), K=self.encoder.num_latents,
+                                          random_start_point=self.training)
+        return seeds
+
+    def encode_point_queries(self, points, point_mask, seeds):
+        """VecSetX encode() for point queries, with the seeds given so their positions are known."""
+        cross_attn, cross_ff = self.encoder.cross_attend_blocks
+        x = self.encoder.point_embed(seeds)
+        x = cross_attn(x, context=self.encoder.point_embed(points), mask=point_mask) + x
+        x = cross_ff(x) + x
+        return self.encoder.bottleneck.pre(x)["x"]
 
     def prepare_surface(self, surface, point_mask=None):
         if point_mask is not None and (point_mask.shape != surface.shape[:2] or not point_mask.all()):
