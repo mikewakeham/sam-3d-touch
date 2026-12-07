@@ -15,12 +15,14 @@ from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
 from sam3d_objects.model.backbone.dit.embedder.vecsetx import autoencoder as vecsetx
 
 REPO_ID = "Zbalpha/VecSetX"
-REVISION = "5fb84917189d2bee8392404f833f42ca5c067e0b"  # the snapshot the touch encoder already loads
+# Each checkpoint at the commit that added it: the learnable one is the snapshot the touch encoder already loads.
 MODELS = {
     "learnable": (vecsetx.learnable_vec1024x32_dim1024_depth24_nb,
-                  "learnable_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-125.pth"),
+                  "learnable_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-125.pth",
+                  "5fb84917189d2bee8392404f833f42ca5c067e0b"),
     "point": (vecsetx.point_vec1024x32_dim1024_depth24_nb,
-              "point_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-110.pth"),
+              "point_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-110.pth",
+              "3f82c587b66a45b33b257be1090ea00372ae9388"),
 }
 SEED_RADII = (0.25, 0.5)
 
@@ -42,9 +44,9 @@ def parse_args():
 
 
 def load_model(name, device):
-    constructor, filename = MODELS[name]
+    constructor, filename, revision = MODELS[name]
     model = constructor()
-    checkpoint = torch.load(hf_hub_download(REPO_ID, filename, revision=REVISION), map_location="cpu",
+    checkpoint = torch.load(hf_hub_download(REPO_ID, filename, revision=revision), map_location="cpu",
                             weights_only=False)
     model.load_state_dict(checkpoint.get("model", checkpoint), strict=True)
     return model.to(device).eval().requires_grad_(False)
