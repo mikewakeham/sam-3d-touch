@@ -28,11 +28,19 @@ def fps(points, count, rng):
     return fpsample.bucket_fps_kdline_sampling(points, count, h=h, start_idx=int(rng.integers(len(points)))).astype(np.int64)
 
 
+def part_names(tmpl):
+    """The hand's parts: the template's bodies, or for MANO (one mesh) the bodies its faces belong to."""
+    return [str(n) for n in (np.unique(tmpl["face_body"]) if "faces" in tmpl else tmpl["names"])]
+
+
 def posed_hand(tmpl, view):
     """The rendered hand in the view's settled pose, in the normalized object frame: x = a * (R p + t) + b per body,
     as make_contact_touch.view_contact_touch and view_contact_touch.py pose it. Returns vertices, faces and each
-    face's index into tmpl['names']."""
+    face's index into part_names(tmpl)."""
     a, b = float(view["hand_a"]), np.asarray(view["hand_b"], float)
+    if "faces" in tmpl:  # MANO: the view's own vertices, already posed
+        part = np.unique(tmpl["face_body"], return_inverse=True)[1].astype(np.int16)
+        return a * np.asarray(view["hand_vertices"], float) + b, tmpl["faces"].astype(np.int64), part
     xmat = np.asarray(view["body_xmat"], float).reshape(-1, 3, 3)
     xpos = np.asarray(view["body_xpos"], float)
     vertices, faces, part = [], [], []
@@ -168,7 +176,7 @@ def make_object(task):
     args, records = task
     root = args.data_root
     tmpl = WORKER["template"]
-    names = [str(n) for n in tmpl["names"]]
+    names = part_names(tmpl)
     outputs, failures, timings = [], [], []
     views = None
     for record in records:

@@ -1,4 +1,4 @@
-"""Blender: render one object with the Shadow-hand grasp chosen for each view (make_data.py --grasp-views).
+"""Blender: render one object with the hand grasp chosen for each view (make_data.py --grasp-views).
 
 Same scene as render_blender.py (import, freeze, normalization, Cycles settings, TRELLIS or fixed lighting); the
 cameras and hand poses come from select_grasp_views.py's views.json. Per view: image.png (object and hand),
@@ -43,23 +43,30 @@ def parse_args():
 
 
 def add_hand(path):
-    """One Blender object per hand body, meshes in the body frame; posed per view through matrix_world."""
+    """One Blender object per hand body, meshes in the body frame; posed per view through matrix_world.
+    MANO (the template has faces): one smooth mesh instead, body -1, its vertices set per view."""
     z = np.load(path)
     material = bpy.data.materials.new("Hand")
     material.use_nodes = True
     shader = material.node_tree.nodes.get("Principled BSDF")
     shader.inputs["Base Color"].default_value = HAND_COLOR
     shader.inputs["Roughness"].default_value = HAND_ROUGHNESS
+    if "faces" in z:
+        parts = [(np.zeros((int(z["faces"].max()) + 1, 3)), z["faces"], -1)]
+    else:
+        parts = [(z[f"{i}_vertices"], z[f"{i}_faces"], int(z[f"{i}_body_id"])) for i in range(len(z["names"]))]
     bodies = []
-    for i in range(len(z["names"])):
+    for i, (vertices, faces, body) in enumerate(parts):
         mesh = bpy.data.meshes.new(f"hand_{i}")
-        mesh.from_pydata(z[f"{i}_vertices"].tolist(), [], z[f"{i}_faces"].tolist())
+        mesh.from_pydata(vertices.tolist(), [], faces.tolist())
+        if body < 0:
+            mesh.polygons.foreach_set("use_smooth", [True] * len(faces))
         mesh.update()
         obj = bpy.data.objects.new(f"hand_{i}", mesh)
         obj.data.materials.append(material)
         obj.pass_index = 2
         bpy.context.scene.collection.objects.link(obj)
-        bodies.append((obj, int(z[f"{i}_body_id"])))
+        bodies.append((obj, body))
     return bodies
 
 
@@ -160,6 +167,10 @@ def main():
         a, b = v["hand_a"], np.array(v["hand_b"])
         xmat, xpos = np.array(v["body_xmat"]), np.array(v["body_xpos"])
         for obj, body in hand:
+            if body < 0:  # MANO: the view's own vertices, already posed
+                obj.data.vertices.foreach_set("co", (a * np.array(v["hand_vertices"]) + b).ravel())
+                obj.data.update()
+                continue
             M = np.eye(4)
             M[:3, :3] = a * xmat[body].reshape(3, 3)
             M[:3, 3] = a * xpos[body] + b

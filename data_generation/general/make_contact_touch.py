@@ -17,6 +17,10 @@ Per view (all lengths in render_blender.py's normalized object frame, where the 
 farthest-point pointmap points then the first 7168 touch points, in the pointmap's normalized frame. Views whose touch
 file already exists only get the joint arrays added (when missing).
 
+MANO (the template has faces): the hand is the view's smooth MANO surface, and the file also gets the hand side of the
+same contact as hand_points_* arrays: skin samples within the tolerance of the object, up to --points by
+farthest-point sampling, with each one's distance to the object.
+
 Writes <view>/touch_grasp_contact.npz next to full_surface.npz and generated_data/samples_touch_grasp_contact.jsonl
 (+ _camframe.jsonl when samples_camframe.jsonl exists). Views with no confirmed contact are listed in
 generated_data/touch_grasp_contact_failures.json and left out of the manifests.
@@ -35,6 +39,7 @@ import warp as wp
 from scipy.ndimage import binary_closing, label
 from scipy.spatial import cKDTree
 
+from make_hand_points import part_names, posed_hand
 from sample_full_surface import classify_visibility, sam_camera_transform, transform_normals, transform_points
 
 wp.config.quiet = True
@@ -146,20 +151,25 @@ def view_contact_touch(record, root, view, tmpl, obj, args, device, debug=False)
     bodies = np.asarray(c["bodies"])
     contact_pts = np.asarray(c["surface"], float).reshape(-1, 3)
     tol = args.tolerance if args.tolerance is not None else CONTACT_THRE * a
-    names = [str(n) for n in tmpl["names"]]
+    names = part_names(tmpl)
     touching = sorted({i for i, n in enumerate(names) for body in set(bodies.tolist()) if n.endswith(body)})
     if not touching:
         raise NoContact("no hand part touches")
-    hv, hf, part_of_face = [], [], []
-    offset = 0
-    for k, i in enumerate(touching):
-        bid = int(tmpl[f"{i}_body_id"])
-        v = tmpl[f"{i}_vertices"].astype(np.float64) @ xmat[bid].T * a + a * xpos[bid] + b
-        hv.append(v)
-        hf.append(tmpl[f"{i}_faces"] + offset)
-        part_of_face.append(np.full(len(tmpl[f"{i}_faces"]), k))
-        offset += len(v)
-    hv, hf, part_of_face = np.concatenate(hv), np.concatenate(hf), np.concatenate(part_of_face)
+    if "faces" in tmpl:  # MANO: one mesh; keep the faces of the touching parts
+        hv, hf, part_of_face = posed_hand(tmpl, view)
+        keep = np.isin(part_of_face, touching)
+        hf, part_of_face = hf[keep], np.searchsorted(touching, part_of_face[keep])
+    else:
+        hv, hf, part_of_face = [], [], []
+        offset = 0
+        for k, i in enumerate(touching):
+            bid = int(tmpl[f"{i}_body_id"])
+            v = tmpl[f"{i}_vertices"].astype(np.float64) @ xmat[bid].T * a + a * xpos[bid] + b
+            hv.append(v)
+            hf.append(tmpl[f"{i}_faces"] + offset)
+            part_of_face.append(np.full(len(tmpl[f"{i}_faces"]), k))
+            offset += len(v)
+        hv, hf, part_of_face = np.concatenate(hv), np.concatenate(hf), np.concatenate(part_of_face)
     hand = wp_mesh(hv, hf, device)
     hand_tm = trimesh.Trimesh(hv, hf, process=False)
     obj_v, obj_f, obj_mesh, obj_normals = obj
@@ -189,13 +199,14 @@ def view_contact_touch(record, root, view, tmpl, obj, args, device, debug=False)
 
     def candidates(faces, count):
         """Hand samples on faces, moved to the closest object point; returns object point, object face, distance
-        to the touching hand parts, nearest part, area per point, and the hand face each came from."""
+        to the touching hand parts, nearest part, area per point, the hand face each came from, the hand sample
+        itself and its distance to the object."""
         hp, source, w = sample_faces(hand_tm, faces, count, rng)
         p, f, d = closest(obj_mesh, hp, device)
         keep = d <= reach
         p, f, source = p[keep], f[keep], source[keep]
         _, hface, dh = closest(hand, p, device)
-        return p, f, dh, part_of_face[hface], np.full(len(p), w), source
+        return p, f, dh, part_of_face[hface], np.full(len(p), w), source, hp[keep], d[keep]
 
     first = candidates(near_faces, args.hand_samples)
     # Second, denser pass on the hand faces whose samples landed on touched surface; first-pass points from those
@@ -204,9 +215,9 @@ def view_contact_touch(record, root, view, tmpl, obj, args, device, debug=False)
     if len(dense):
         second = candidates(dense, args.hand_samples)
         first = tuple(x[~np.isin(first[5], dense)] for x in first)
-        pts, faces, dist, part, weight, _ = (np.concatenate([x, y]) for x, y in zip(first, second))
+        pts, faces, dist, part, weight, source, hand_pts, hand_dist = (np.concatenate([x, y]) for x, y in zip(first, second))
     else:
-        pts, faces, dist, part, weight, _ = first
+        pts, faces, dist, part, weight, source, hand_pts, hand_dist = first
     touched = dist <= part_tol[part]
     if not touched.any():
         raise NoContact("no surface within the tolerance of the touching hand parts")
@@ -229,6 +240,12 @@ def view_contact_touch(record, root, view, tmpl, obj, args, device, debug=False)
     chosen = np.concatenate(chosen)
     chosen = chosen[fps(pts[chosen], len(chosen), rng)]
     hits = sum(len(idx) > 0 for idx in near)
+    hand_side = None
+    if "faces" in tmpl:  # MANO: the same contact seen from the hand, the skin within the tolerance of the object
+        on = keep[hand_dist[keep] <= part_tol[part_of_face[source[keep]]]]
+        on = on[fps(hand_pts[on], args.points, rng)]
+        hand_side = dict(points=hand_pts[on], distance=hand_dist[on],
+                         part=np.asarray([touching[p] for p in part_of_face[source[on]]], np.int16))
     if debug:
         covered = np.zeros(len(contact_pts), bool)
         if len(keep):
@@ -236,13 +253,13 @@ def view_contact_touch(record, root, view, tmpl, obj, args, device, debug=False)
         steps = dict(points=pts, distance=dist, part=part, part_tol=part_tol, touched=touched, region=region,
                      kept=keep, chosen=chosen, contact_part=contact_part, contact_gap=contact_gap,
                      contact_covered=covered, touching=touching, hand_vertices=hv, hand_faces=hf,
-                     part_of_face=part_of_face)
+                     part_of_face=part_of_face, hand_side=hand_side)
     stats = dict(tolerance=float(tol), part_offset=bool(args.part_offset), part_gap=part_gap.tolist(), candidates=int(len(pts)), touched=int(touched.sum()), region=int(region.sum()),
                  kept=int(len(keep)), pieces=int(len(confirmed)), contacts=int(len(contact_pts)),
                  contacts_in_region=int(hits), parts=[names[touching[p]] for p in parts_here],
                  part_area=areas.tolist(), part_points=quota.tolist())
     result = (pts[chosen], obj_normals[faces[chosen]], np.asarray([touching[p] for p in part[chosen]], np.int16),
-              names, stats)
+              names, stats, hand_side)
     return result + (steps,) if debug else result
 
 
@@ -265,7 +282,7 @@ def mesh_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def save_view(record, root, path, points, normals, part, names, stats, obj_hash, args):
+def save_view(record, root, path, points, normals, part, names, stats, hand_side, obj_hash, args):
     transform = sam_camera_transform(root / record["camera_path"])
     with np.load(root / record["camera_path"], allow_pickle=False) as camera:
         K, T = camera["K"], camera["T_camera_from_object"]
@@ -286,6 +303,12 @@ def save_view(record, root, path, points, normals, part, names, stats, obj_hash,
         contacts_in_region=np.int64(stats["contacts_in_region"]), pieces=np.int64(stats["pieces"]),
         part_area=np.array(stats["part_area"]), part_points=np.array(stats["part_points"]),
         mesh_sha256=obj_hash, numpy_version=np.__version__, warp_version=wp.__version__)
+    if hand_side is not None:  # MANO: the touching skin; distances to the object surface, in object sizes
+        arrays.update(
+            hand_points_camera=transform_points(hand_side["points"], transform).astype(np.float32),
+            hand_points_object=hand_side["points"].astype(np.float32), hand_part_index=hand_side["part"],
+            hand_distance=hand_side["distance"].astype(np.float32),
+            hand_point_visibility=classify_visibility(hand_side["points"], K, T, depth, vis_tol))
     temporary = path.with_name(f".{path.stem}.tmp.npz")
     np.savez_compressed(temporary, **arrays)
     temporary.replace(path)
@@ -394,8 +417,8 @@ def make_object(task):
             views = json.loads((root / record["grasp_views_path"]).read_text())["views"]
         view = views[int(record["grasp_view_index"])]
         try:
-            points, normals, part, names, stats = view_contact_touch(record, root, view, tmpl, obj, args, device)
-            save_view(record, root, path, points, normals, part, names, stats, obj_hash, args)
+            points, normals, part, names, stats, hand_side = view_contact_touch(record, root, view, tmpl, obj, args, device)
+            save_view(record, root, path, points, normals, part, names, stats, hand_side, obj_hash, args)
             if args.joint_pointmap:
                 save_joint(record, root, path, args)
         except NoContact as error:

@@ -15,6 +15,11 @@ Per object (one per worker):
 
 Outputs in DATA_ROOT/grasp_views/: hand_template.npz, <object_id>/candidates.npz, <object_id>/views.json,
 object_ids.json (for make_data.py --object-ids), settings.json, summary.json.
+
+--hand mano: the hand is the smooth MANO surface (mano_hand.py), not the rigid collision pieces Dexonomy simulates.
+hand_template.npz then holds its faces and each face's hand body, and every view adds hand_vertices (m, in the
+frame of body_xpos), mano_pose, mano_trans, mano_shape and skin_gap_m: render_gap_m measured from that surface. A grasp
+is replaced when either gap is over --max-render-gap.
 """
 import argparse
 import json
@@ -35,6 +40,8 @@ from omegaconf import OmegaConf  # noqa: E402
 from dexonomy.sim import HandCfg, MuJoCo_EvalCfg, MuJoCo_EvalEnv, MuJoCo_VisEnv  # noqa: E402
 from dexonomy.util.file_util import load_json, load_scene_cfg  # noqa: E402
 from dexonomy.util.traj_util import get_planner  # noqa: E402
+
+from mano_hand import ManoHand  # noqa: E402
 
 DEX_ASSETS = Path(dexonomy.__path__[0]).parent / "assets" / "hand"
 CUBE_RADIUS = np.sqrt(3) / 2  # render_blender.py: radius of the normalized unit cube's bounding sphere
@@ -198,8 +205,19 @@ def init_worker(hand):
     wp.init()
     WORKER["env"] = MuJoCo_VisEnv(hand_cfg=HandCfg(xml_path=str(DEX_ASSETS / hand / "right.xml"), freejoint=True),
                                   vis_mode="visual")
+    WORKER["mano"] = ManoHand(DEX_ASSETS / hand / "tools" / "mano_right.npz", WORKER["env"]) if hand == "mano" else None
     WORKER["groups"] = {}
     WORKER["eval"] = dexonomy_eval_settings()
+
+
+def posed_hand(qpos):
+    """Body rotations and positions of a hand pose, and the mesh that gets rendered (Dexonomy's frame, m)."""
+    env, mano = WORKER["env"], WORKER["mano"]
+    xmat, xpos = env.forward_kinematics(qpos)
+    if mano is None:
+        m = env.get_posed_mesh(xmat, xpos, "hand")
+        return xmat, xpos, m.vertices, m.faces
+    return xmat, xpos, mano.vertices(xmat, xpos), mano.faces
 
 
 def required_groups(grasp_dir, hand, t):
@@ -270,6 +288,18 @@ def grasp_contacts(c, a, b, obj_mesh, groups, device):
             for grp in groups]
     return dict(finger=finger[near], surface=surface[near], normal=normal[near], dist_m=dist[near],
                 bodies=bodies[near].tolist(), render_gap_m=max(gaps) if gaps else np.inf)
+
+
+def skin_gap(qpos, a, b, obj_mesh, groups, device):
+    """grasp_contacts' render_gap_m measured from the smooth MANO surface instead of the simulated contacts: the
+    worst required group's distance to the rendered mesh in metres."""
+    mano = WORKER["mano"]
+    skin = trimesh.Trimesh(posed_hand(qpos)[2] * a + b, mano.skin_faces, process=False)
+    pts, face = trimesh.sample.sample_surface(skin, 8192, seed=0)
+    _, d = closest(obj_mesh, pts, device)
+    body = mano.face_body[face]
+    gaps = [float(d[np.isin(body, grp)].min()) / a if np.isin(body, grp).any() else np.inf for grp in groups]
+    return max(gaps) if gaps else np.inf
 
 
 def select_grasps(table_rows, n_views, rng, check):
@@ -405,9 +435,13 @@ def process_object(task):
             hand_qpos[row], c, motion[row] = settle_grasp(z, row, *scenes[size], WORKER["eval"])
         else:  # the stored grasp pose and its contacts, before the squeeze
             hand_qpos[row], c, motion[row] = z["grasp_qpos"][row].astype(np.float64), z["contacts"][row], {}
-        contacts[row] = grasp_contacts(c, a, b, obj_mesh, required_groups(args.grasp_dir, args.hand,
-                                                                           str(z["type"][row])), device)
-        return args.max_render_gap is None or contacts[row]["render_gap_m"] <= args.max_render_gap
+        groups = required_groups(args.grasp_dir, args.hand, str(z["type"][row]))
+        contacts[row] = grasp_contacts(c, a, b, obj_mesh, groups, device)
+        gap = contacts[row]["render_gap_m"]
+        if WORKER["mano"] is not None:  # the rendered fingers are the smooth surface: it has to be close as well
+            contacts[row]["skin_gap_m"] = skin_gap(hand_qpos[row], a, b, obj_mesh, groups, device)
+            gap = max(gap, contacts[row]["skin_gap_m"])
+        return args.max_render_gap is None or gap <= args.max_render_gap
 
     picked, reused, rejected = select_grasps(table_rows, args.num_views, rng, check)
     if not picked:
@@ -417,12 +451,11 @@ def process_object(task):
     rows, views, masks = [], [], []
     for v, (g, re_used) in enumerate(zip(picked, reused)):
         a, b = hand_affine(s1["clean"]["normalize"], s_r, off_r, float(z["scale"][g]))
-        xmat, xpos = env.forward_kinematics(hand_qpos[g])
-        hand_m = env.get_posed_mesh(xmat, xpos, "hand")
-        hand_v = hand_m.vertices * a + b
-        hand_mesh = wp_mesh(hand_v, hand_m.faces, device)
+        xmat, xpos, hand_v, hand_f = posed_hand(hand_qpos[g])
+        hand_v = hand_v * a + b
+        hand_mesh = wp_mesh(hand_v, hand_f, device)
         _, hd = closest(obj_mesh, hand_v[:: max(1, len(hand_v) // 4000)], device)
-        pts = np.concatenate([obj_hull, trimesh.Trimesh(hand_v, hand_m.faces, process=False).convex_hull.vertices])
+        pts = np.concatenate([obj_hull, trimesh.Trimesh(hand_v, hand_f, process=False).convex_hull.vertices])
         offset = rng.rand(2)
         fovs, _ = sample_fovs(rng, args.candidates)
         cams = []
@@ -487,6 +520,11 @@ def process_object(task):
             stats={k: float(st[k][i]) for k in ("object_share", "object_visible_share", "hand_share", "occluded",
                                                "contacts_visible_object_only", "contacts_visible", "distance",
                                                "hand_gap", "render_gap_m")}))
+        if WORKER["mano"] is not None:
+            pose, trans = WORKER["mano"].pose(w["xmat"], w["xpos"])
+            out_views[-1].update(hand_vertices=WORKER["mano"].vertices(w["xmat"], w["xpos"]).tolist(),
+                                 mano_pose=pose.tolist(), mano_trans=trans.tolist(), mano_shape=[0.0] * 10,
+                                 skin_gap_m=contacts[g]["skin_gap_m"])
     np.savez_compressed(od / "candidates.npz", **st)
     selection = {k: getattr(args, k) for k in ("selection", "balance_on", "occlusion_bins", "min_object_visible_share",
                                                 "min_object_share",
@@ -574,6 +612,8 @@ def main():
         m = env.get_body_mesh(name)
         tmpl[f"{i}_vertices"], tmpl[f"{i}_faces"] = m.vertices.astype(np.float32), m.faces.astype(np.int32)
         tmpl[f"{i}_body_id"] = np.int64(env.get_body_id(name))
+    if WORKER["mano"] is not None:  # one mesh for the whole hand; its vertices are saved per view
+        tmpl["faces"], tmpl["face_body"] = WORKER["mano"].faces, WORKER["mano"].face_body
     np.savez_compressed(out_root / "hand_template.npz", **tmpl)
 
     print(f"Selecting views for {len(uids)} objects | workers={args.workers} | "

@@ -15,6 +15,7 @@ import make_contact_touch as mct
 
 FINGER = {"th": (230, 25, 75), "ff": (0, 130, 200), "mf": (40, 160, 60), "rf": (245, 130, 48), "lf": (145, 30, 180),
           "palm": (240, 50, 230)}
+MANO_FINGER = {"thumb": "th", "index": "ff", "middle": "mf", "ring": "rf", "pinky": "lf"}  # MANO body names
 GREY = (170, 170, 170)
 RENDER_HAND = (225, 225, 225)  # render_grasp_views.py HAND_COLOR 0.75 (linear) shown in sRGB
 
@@ -49,13 +50,18 @@ def load_convex_pieces(grasp_dir, uid, s_render, offset_render):
     return pieces
 
 
-def finger_color(name):
+def plain(name):
     n = name.replace("hand-", "").replace("rh_", "")
+    return next((v + n[len(k):] for k, v in MANO_FINGER.items() if n.startswith(k)), n)
+
+
+def finger_color(name):
+    n = plain(name)
     return FINGER["palm"] if n.startswith("palm") else FINGER.get(n[:2], GREY)
 
 
 def short(name):
-    n = name.replace("hand-", "").replace("rh_", "")
+    n = plain(name)
     seg = {"distal": " tip", "middle": " middle", "proximal": " base", "knuckle": " knuckle", "metacarpal": " metacarpal",
            "hub": " hub"}
     finger = {"th": "thumb", "ff": "index", "mf": "middle", "rf": "ring", "lf": "little"}
@@ -172,6 +178,7 @@ class Viewer:
                 ("filled", "Gap-filled surface", False, 1.0, 0.2),
                 ("dropped", "Dropped pieces (no MuJoCo contact)", False, 1.0, 0.25),
                 ("final", "Final touch points", True, 1.0, 0.2),
+                ("hand_touch", "Touch points on the hand (MANO)", False, 1.0, 0.2),
                 ("hand_mesh_points", "Hand surface points (saved, 7168)", False, 1.0, 0.15),
                 ("hand_pixels", "Hand pointmap points (saved, 1024)", False, 1.0, 0.25),
                 ("camera", "Image camera", True, None, None),
@@ -290,7 +297,7 @@ class Viewer:
             if key != self.requested:  # a newer request came in while waiting; it runs instead
                 return
             try:
-                *_, stats, steps = mct.view_contact_touch(record, self.root, view, self.tmpl, self.obj, args,
+                *_, stats, _, steps = mct.view_contact_touch(record, self.root, view, self.tmpl, self.obj, args,
                                                           self.device, debug=True)
                 self.steps, self.stats, self.error = steps, stats, None
             except mct.NoContact as error:
@@ -308,7 +315,7 @@ class Viewer:
             self.gui_contacts.content = ""
             return
         s, st = self.stats, self.steps
-        names = [str(n) for n in self.tmpl["names"]]
+        names = mct.part_names(self.tmpl)
         covered = st["contact_covered"]
         tol_txt = ", ".join(f"{short(names[st['touching'][k]])} {100 * t:.2f}%" for k, t in enumerate(st["part_tol"])) \
             if s["part_offset"] else f"{100 * s['tolerance']:.2f}%"
@@ -349,7 +356,7 @@ class Viewer:
         if not show.value or op == 0:
             return
         radius = size.value / 100 if size is not None else None
-        names = [str(n) for n in self.tmpl["names"]]
+        names = mct.part_names(self.tmpl)
         a, b = float(self.view["hand_a"]), np.asarray(self.view["hand_b"], float)
         xmat = np.asarray(self.view["body_xmat"], float).reshape(-1, 3, 3)
         xpos = np.asarray(self.view["body_xpos"], float)
@@ -364,6 +371,13 @@ class Viewer:
             for j, (v, f) in enumerate(self.pieces or []):
                 out.append(sc.add_mesh_simple(f"/pieces/{j}", v, f, color=piece_color(j),
                                               opacity=op if op < 1 else None, side="double"))
+        elif key == "hand" and "faces" in self.tmpl:  # MANO: one mesh, drawn part by part for the colours
+            v, f, part = mct.posed_hand(self.tmpl, self.view)
+            for i, n in enumerate(names):
+                color = RENDER_HAND if self.gui_hand_color.value == "as rendered" else \
+                    finger_color(n) if n in touching_names else GREY
+                out.append(sc.add_mesh_simple(f"/hand/{i}", v, f[part == i], color=color,
+                                              opacity=op if op < 1 else None, side="double", flat_shading=False))
         elif key == "hand":
             for i, n in enumerate(names):
                 bid = int(self.tmpl[f"{i}_body_id"])
@@ -434,6 +448,12 @@ class Viewer:
                 pts = st["points"][st["chosen"]]
                 colors = np.array([finger_color(names[st["touching"][p]]) for p in st["part"][st["chosen"]]], np.uint8)
             out += self.spheres("/final", pts, colors, radius, op)
+        elif key == "hand_touch":
+            side = self.steps["hand_side"]
+            if side is None:
+                return
+            colors = np.array([finger_color(names[p]) for p in side["part"]], np.uint8)
+            out += self.spheres("/hand_touch", side["points"], colors, radius, op)
         elif key == "camera":
             R, t = self.T[:3, :3], self.T[:3, 3]
             h, w = self.image.shape[:2]
