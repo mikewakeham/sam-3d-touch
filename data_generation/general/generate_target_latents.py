@@ -326,6 +326,7 @@ def write_camera_manifests(data_root, records):
 
 def camera_main(argv):
     import argparse
+    import fcntl
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
     from make_data import save_json
@@ -335,10 +336,15 @@ def camera_main(argv):
     parser.add_argument("--encoder-checkpoint", type=Path, default=DEFAULT_ENCODER_CHECKPOINT)
     parser.add_argument("--limit", type=int, help="Encode only the first N objects; do not publish manifests")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--shard", type=int, nargs=2, metavar=("INDEX", "COUNT"),
+                        help="Encode objects INDEX, INDEX+COUNT, ... only (a Slurm array, as make_data.py); "
+                             "the last shard to finish writes the manifests")
     args = parser.parse_args(argv)
     args.data_root = args.data_root.resolve()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.shard is not None and not 0 <= args.shard[0] < args.shard[1]:
+        parser.error("--shard needs 0 <= INDEX < COUNT")
     generated = args.data_root / "generated_data"
     print(f"Reading manifest and encoder metadata from {generated}", flush=True)
     source = generated / "samples.jsonl"
@@ -367,6 +373,13 @@ def camera_main(argv):
     else:
         save_json(metadata, metadata_path)
     objects = list(groups.values())[:args.limit]
+    if args.shard is not None:
+        index, count = args.shard
+        objects = objects[index::count]
+        markers = generated / "shards"
+        markers.mkdir(exist_ok=True)
+        # A rerun of this shard is not done until it finishes again.
+        (markers / f"camframe_{index}_of_{count}.json").unlink(missing_ok=True)
     gpu_ids = [gpu.strip() for gpu in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
                if gpu.strip() and gpu.strip() != "-1"]
     if not gpu_ids:
@@ -380,10 +393,19 @@ def camera_main(argv):
                    for i, gpu in enumerate(gpu_ids) if objects[i::len(gpu_ids)]]
         for future in futures:
             future.result()
-    if args.limit is None:
-        write_camera_manifests(args.data_root, records)
-    else:
+    if args.limit is not None:
         print("Subset complete; rerun without --limit to finish and publish manifests.", flush=True)
+    elif args.shard is None:
+        write_camera_manifests(args.data_root, records)
+    else:  # as make_data.py finish_shard: the last shard to finish writes the manifests
+        save_json({"shard": index, "count": count, "objects": len(objects)}, markers / f"camframe_{index}_of_{count}.json")
+        with (generated / ".camframe.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            missing = [i for i in range(count) if not (markers / f"camframe_{i}_of_{count}.json").is_file()]
+            if missing:
+                print(f"Shard {index}/{count}: waiting for shards {missing}; the last one writes the manifests", flush=True)
+            else:
+                write_camera_manifests(args.data_root, records)
 
 
 def main(argv=None):
