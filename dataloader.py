@@ -21,7 +21,7 @@ from torch.utils.data import (
 )
 
 
-from data_generation.general.pointmaps import depth_to_pointmap
+from data_generation.general.pointmaps import depth_to_pointmap, load_depth
 from data_generation.general.sample_full_surface import validate_surface, sam_camera_transform, transform_points, transform_normals
 from data_generation.general.surface_pool import select_surface_pool
 from data_generation.general.sample_touch_patches import select_patch_indices
@@ -236,7 +236,7 @@ class TouchDataset(Dataset):
     def load_pointmap(self, record):
         if record.get("pointmap_path"):
             return np.load(self.resolve_path(record["pointmap_path"]), allow_pickle=False).astype(np.float32, copy=False)
-        depth = np.load(self.resolve_path(record["depth_path"]), allow_pickle=False)
+        depth = load_depth(self.resolve_path(record["depth_path"]))
         with np.load(self.resolve_path(record["camera_path"]), allow_pickle=False) as camera:
             return depth_to_pointmap(depth, camera["K"])
 

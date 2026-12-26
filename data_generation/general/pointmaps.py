@@ -36,3 +36,15 @@ def depth_to_pointmap(depth, K):
     return pointmap
 
 
+def load_depth(path):
+    # depth.npz (compressed) or depth.npy (datasets made before depth was compressed)
+    depth = np.load(path, allow_pickle=False)
+    if isinstance(depth, np.ndarray):
+        return depth
+    with depth:
+        return depth["depth"]
+
+
+def depth_file(view_dir):
+    path = view_dir / "depth.npz"
+    return path if path.is_file() else view_dir / "depth.npy"

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from pointmaps import depth_to_pointmap
+from pointmaps import depth_file, depth_to_pointmap, load_depth
 from generate_target_latents import load_normalized_mesh
 from sample_full_surface import sam_camera_transform, transform_points, transform_normals
 from surface_pool import validate_surface_pool
@@ -61,7 +61,7 @@ def load_view(args):
     mesh.apply_transform(np.diag([-1., -1., 1., 1.]) @ T_camera_from_object)
 
     rgba = np.array(Image.open(view_dir / "image.png"))
-    pointmap = depth_to_pointmap(np.load(view_dir / "depth.npy", allow_pickle=False), K)
+    pointmap = depth_to_pointmap(load_depth(depth_file(view_dir)), K)
 
     with np.load(view_dir / "full_surface.npz") as data:
         surface = dict(data)

@@ -269,7 +269,7 @@ def load_evaluation(evaluation_dir, sample_id, conditions=None, modes=('mesh',),
 def load_dataset_view(root, object_id, view_id):
     # Current general/view_data.py layout and transforms; no training imports.
     from PIL import Image
-    from data_generation.general.pointmaps import depth_to_pointmap
+    from data_generation.general.pointmaps import depth_file, depth_to_pointmap, load_depth
 
     directory = Path(root) / 'generated_data' / object_id
     view = directory / 'views' / f'{view_id:03d}'
@@ -280,7 +280,7 @@ def load_dataset_view(root, object_id, view_id):
     mesh.apply_transform(transform)
     items = [{'name': 'mesh', 'mesh': mesh}]
     rgba = np.array(Image.open(view / 'image.png').convert('RGBA'))
-    points = depth_to_pointmap(np.load(view / 'depth.npy', allow_pickle=False), K)
+    points = depth_to_pointmap(load_depth(depth_file(view)), K)
     valid = np.isfinite(points).all(axis=-1) & (rgba[..., 3] > 0)
     items.append({'name': 'pointmap', 'points': points[valid], 'colors': rgba[..., :3][valid]})
     surface = view / 'full_surface.npz'

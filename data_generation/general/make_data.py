@@ -20,6 +20,7 @@ from generate_target_latents import (
     DEFAULT_ENCODER_CHECKPOINT, encode_objects,
     load_normalized_mesh, save_metadata, checkpoint_sha256,
 )
+from pointmaps import load_depth
 from sample_full_surface import sample_full_surface, save_surface
 from surface_pool import DEFAULT_POOL_POINTS, make_surface_pool, save_surface_pool
 
@@ -292,7 +293,7 @@ def render_complete(object_dir, num_views, grasp=False):
         return False
     files = [object_dir / name for name in ("mesh.npz", "object_transform.npz", "render_metadata.json")]
     files += [object_dir / "views" / f"{i:03d}" / name for i in range(num_views)
-              for name in ("image.png", "depth.npy", "camera.npz") + (("object_mask.png", "hand_mask.png") if grasp else ())]
+              for name in ("image.png", "depth.npz", "camera.npz") + (("object_mask.png", "hand_mask.png") if grasp else ())]
     if not all(path.is_file() and path.stat().st_size > 0 for path in files):
         return False
     metadata = json.loads((object_dir / "render_metadata.json").read_text())
@@ -322,7 +323,7 @@ def package_object(obj, split, args):
     for index in range(args.num_views):
         view_id = f"{index:03d}"
         view_dir = object_dir / "views" / view_id
-        depth = np.load(view_dir / "depth.npy", allow_pickle=False)
+        depth = load_depth(view_dir / "depth.npz")
         if depth.shape != (args.resolution, args.resolution):
             raise ValueError(f"Unexpected depth shape in {view_dir}: {depth.shape}")
         with Image.open(view_dir / "image.png") as image:
@@ -336,8 +337,8 @@ def package_object(obj, split, args):
         depth[rgba[..., 3] == 0] = np.nan
         if not np.any(np.isfinite(depth) & (depth > 0)):
             raise ValueError(f"No finite foreground depth: {view_dir}")
-        np.save(view_dir / "depth.npy", depth)
-        arrays = sample_full_surface(points, view_dir / "camera.npz", view_dir / "depth.npy",
+        np.savez_compressed(view_dir / "depth.npz", depth=depth)
+        arrays = sample_full_surface(points, view_dir / "camera.npz", view_dir / "depth.npz",
                                      args.visibility_tolerance, normals, face_indices)
         arrays.update(requested_point_count=args.num_points, sample_seed_parts=seed_parts,
                       sample_seed=sample_seed, surface_area=mesh.area, mesh_sha256=mesh_hash,
@@ -346,7 +347,7 @@ def package_object(obj, split, args):
         record = {"sample_id": f"{obj['object_id']}_{view_id}", "object_id": obj["object_id"],
                   "view_id": view_id, "split": split, "touch_path": None, "target_path": None}
         for key, path in {
-            "image_path": view_dir / "image.png", "depth_path": view_dir / "depth.npy",
+            "image_path": view_dir / "image.png", "depth_path": view_dir / "depth.npz",
             "camera_path": view_dir / "camera.npz",
             "full_surface_path": view_dir / "full_surface.npz",
             "object_transform_path": object_dir / "object_transform.npz", "mesh_path": object_dir / "mesh.npz",

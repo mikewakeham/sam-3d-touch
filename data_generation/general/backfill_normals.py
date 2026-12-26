@@ -10,6 +10,7 @@ import numpy as np
 import trimesh
 
 from generate_target_latents import checkpoint_sha256, load_normalized_mesh
+from pointmaps import depth_file, load_depth
 from sample_full_surface import (
     NORMAL_METHOD, classify_visibility, sam_camera_transform, save_surface,
     transform_normals, transform_points, validate_surface,
@@ -88,7 +89,7 @@ def backfill_object(object_dir, dry_run=False, check_only=False, pool_points=DEF
                              "Use the original NumPy/Trimesh versions; no normals were assigned.")
         with np.load(view_dir / "camera.npz", allow_pickle=False) as camera:
             labels = classify_visibility(points, camera["K"], camera["T_camera_from_object"],
-                                         np.load(view_dir / "depth.npy", allow_pickle=False),
+                                         load_depth(depth_file(view_dir)),
                                          float(arrays["visibility_tolerance"]))
         if not np.array_equal(labels, arrays["point_visibility"]):
             raise ValueError(f"Saved visibility does not match the mesh/camera/depth: {path}")

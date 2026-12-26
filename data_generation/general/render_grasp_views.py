@@ -2,7 +2,7 @@
 
 Same scene as render_blender.py (import, freeze, normalization, Cycles settings, TRELLIS or fixed lighting); the
 cameras and hand poses come from select_grasp_views.py's views.json. Per view: image.png (object and hand),
-object_mask.png and hand_mask.png (visible pixels, 0/255), depth.npy
+object_mask.png and hand_mask.png (visible pixels, 0/255), depth.npz
 (object + hand, camera-axis z) and camera.npz in render_blender.py's format.
 """
 import argparse
@@ -196,7 +196,7 @@ def main():
             raise RuntimeError(f"Expected one depth and one index EXR in {view_dir}")
         depth = load_depth_exr(depth_files[0])  # camera-axis z, as render_blender.render_view
         depth[~(np.isfinite(depth) & (depth > 0) & (depth < camera_data.clip_end))] = np.nan
-        np.save(view_dir / "depth.npy", depth)
+        np.savez_compressed(view_dir / "depth.npz", depth=depth)
         index = np.rint(load_depth_exr(index_files[0])).astype(np.uint8)  # 1 object, 2 hand (pass_index)
         write_mask_png(view_dir / "object_mask.png", index == 1)
         write_mask_png(view_dir / "hand_mask.png", index == 2)

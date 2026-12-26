@@ -19,7 +19,7 @@ from PIL import Image
 
 from generate_target_latents import load_normalized_mesh, save_target, validate_target, voxelize_mesh
 from make_data import get_objects, make_splits, parse_args, render_object
-from pointmaps import depth_to_pointmap
+from pointmaps import depth_to_pointmap, load_depth
 from sample_full_surface import classify_visibility, transform_points, transform_normals, validate_surface
 
 HERE = Path(__file__).resolve().parent.parent
@@ -226,7 +226,7 @@ bpy.ops.wm.usd_export(filepath=str(root / 'scene.usdc'))
         for record in self.records:
             mesh = load_normalized_mesh(self.output / record['mesh_path'])
             with np.load(self.output / record['camera_path']) as camera:
-                pointmap = depth_to_pointmap(np.load(self.output / record['depth_path']), camera['K'])
+                pointmap = depth_to_pointmap(load_depth(self.output / record['depth_path']), camera['K'])
                 T = np.diag([-1, -1, 1, 1]) @ camera['T_camera_from_object']
                 self.assertEqual(camera['pose_source_frame'].item(), 'normalized_object')
                 self.assertEqual(camera['pose_coordinate_frame'].item(), 'sam_camera')
@@ -303,7 +303,7 @@ bpy.ops.wm.usd_export(filepath=str(root / 'scene.usdc'))
                 np.testing.assert_allclose(camera['rotation'], transform[:3, :3], atol=1e-6)
                 np.testing.assert_array_equal(camera['translation'], original['translation'])
                 np.testing.assert_array_equal(camera['scale'], original['scale'])
-                depth = np.load(output / row['depth_path'])
+                depth = load_depth(output / row['depth_path'])
                 pointmap = depth_to_pointmap(depth, camera['K'])
             points = pointmap[np.isfinite(pointmap).all(-1)]
             self.assertGreater(len(points), 30)
@@ -374,7 +374,7 @@ bpy.ops.wm.usd_export(filepath=str(root / 'scene.usdc'))
                         'object_transform_path', 'mesh_path'):
                 self.assertTrue((output / row[key]).is_file(), key)
             rgba = np.asarray(Image.open(output / row['image_path']))
-            depth = np.load(output / row['depth_path'])
+            depth = load_depth(output / row['depth_path'])
             self.assertEqual(rgba.shape, (768, 768, 4))
             self.assertEqual(depth.dtype, np.float32)
             self.assertTrue(np.isnan(depth[rgba[..., 3] == 0]).all())
@@ -570,7 +570,7 @@ bpy.ops.wm.usd_export(filepath=str(root / 'scene.usdc'))
         row = rows[1]
         np.testing.assert_array_equal(np.asarray(Image.open(output / row['image_path'])),
                                       np.asarray(Image.open(subset / row['image_path'])))
-        np.testing.assert_array_equal(np.load(output / row['depth_path']), np.load(subset / row['depth_path']))
+        np.testing.assert_array_equal(load_depth(output / row['depth_path']), load_depth(subset / row['depth_path']))
         with np.load(output / row['camera_path']) as original, np.load(subset / row['camera_path']) as repeated:
             for key in original.files:
                 np.testing.assert_array_equal(original[key], repeated[key])

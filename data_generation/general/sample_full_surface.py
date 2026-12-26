@@ -3,6 +3,11 @@
 
 import numpy as np
 
+try:
+    from .pointmaps import load_depth
+except ImportError:
+    from pointmaps import load_depth
+
 
 NORMAL_METHOD = "triangle_face_winding"
 
@@ -90,7 +95,7 @@ def sample_full_surface(points, camera_path, depth_path, tolerance, normals, fac
     with np.load(camera_path, allow_pickle=False) as camera:
         K = camera["K"]
         camera_transform = camera["T_camera_from_object"]
-    depth = np.load(depth_path, allow_pickle=False)
+    depth = load_depth(depth_path)
     # OpenCV -> SAM camera axes, matching depth_to_pointmap().
     T_sam_from_object = sam_camera_transform(camera_path)
     points_camera = transform_points(points, T_sam_from_object).astype(np.float32)

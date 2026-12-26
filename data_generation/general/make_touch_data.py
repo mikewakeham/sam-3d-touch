@@ -17,6 +17,7 @@ import trimesh
 
 from generate_target_latents import checkpoint_sha256, load_normalized_mesh
 from make_data import format_time
+from pointmaps import load_depth
 from sample_full_surface import classify_visibility, sam_camera_transform, transform_points, validate_surface
 from sample_touch_patches import (InsufficientHiddenCandidates, InvalidTouchGeometry,
                                   make_patch_bank, save_patches, select_patch_indices)
@@ -151,7 +152,7 @@ def make_patches(args, record, mesh, mesh_hash):
         raise ValueError(f'Saved surface does not match original mesh: {surface_path}')
     with np.load(root / record['camera_path'], allow_pickle=False) as saved:
         camera = dict(saved)
-    depth = np.load(root / record['depth_path'], allow_pickle=False)
+    depth = load_depth(root / record['depth_path'])
     tolerance = float(surface['visibility_tolerance'])
     visibility = classify_visibility(points, camera['K'], camera['T_camera_from_object'], depth, tolerance)
     if not np.array_equal(visibility, surface['point_visibility']):

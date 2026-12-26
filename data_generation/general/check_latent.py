@@ -2,7 +2,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from pointmaps import depth_to_pointmap
+from pointmaps import depth_file, depth_to_pointmap, load_depth
 import torch
 import trimesh
 from scipy.spatial import cKDTree
@@ -137,7 +137,7 @@ def main():
     object_transform_path = object_dir / "object_transform.npz"
     target_path = object_dir / "target_latent.npz"
     camera_path = view_dir / "camera.npz"
-    depth_path = view_dir / "depth.npy"
+    depth_path = depth_file(view_dir)
 
     for path in [
         model_path,
@@ -227,7 +227,7 @@ def main():
     flip = np.diag([-1.0, -1.0, 1.0, 1.0])
     T_sam_from_object = flip @ T_camera_from_object
 
-    pointmap = depth_to_pointmap(np.load(depth_path, allow_pickle=False), K).astype(np.float64)
+    pointmap = depth_to_pointmap(load_depth(depth_path), K).astype(np.float64)
     valid_pointmap = np.isfinite(pointmap).all(axis=-1)
     pointmap_points = pointmap[valid_pointmap]
 

@@ -493,7 +493,7 @@ def render_view(view_index, camera, K, output_dir, depth_output, object_transfor
     valid = np.isfinite(z_depth) & (z_depth > 0) & (z_depth < camera.data.clip_end)
     z_depth[~valid] = np.nan
 
-    np.save(view_dir / "depth.npy", z_depth)
+    np.savez_compressed(view_dir / "depth.npz", depth=z_depth)
 
     camera_transform = camera_extrinsics(camera)
     transform = camera_transform @ object_transform

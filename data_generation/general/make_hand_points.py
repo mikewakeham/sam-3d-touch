@@ -9,6 +9,7 @@ import fpsample
 import numpy as np
 import trimesh
 
+from pointmaps import load_depth
 from sample_full_surface import classify_visibility, sam_camera_transform, transform_points
 
 NAME = "hand_points"
@@ -77,7 +78,7 @@ def save_view(record, root, path, points, part, names, args):
         K, T = camera["K"], camera["T_camera_from_object"]
     with np.load(root / record["full_surface_path"], allow_pickle=False) as surface:
         vis_tol = float(surface["visibility_tolerance"])
-    depth = np.load(root / record["depth_path"], allow_pickle=False)
+    depth = load_depth(root / record["depth_path"])
     arrays = dict(
         format_version=np.int64(FORMAT_VERSION), data_kind="hand_points", coordinate_frame="sam_camera",
         points_camera=transform_points(points, transform).astype(np.float32),

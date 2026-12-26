@@ -40,6 +40,7 @@ from scipy.ndimage import binary_closing, label
 from scipy.spatial import cKDTree
 
 from make_hand_points import part_names, posed_hand
+from pointmaps import load_depth
 from sample_full_surface import classify_visibility, sam_camera_transform, transform_normals, transform_points
 
 wp.config.quiet = True
@@ -288,7 +289,7 @@ def save_view(record, root, path, points, normals, part, names, stats, hand_side
         K, T = camera["K"], camera["T_camera_from_object"]
     with np.load(root / record["full_surface_path"], allow_pickle=False) as surface:
         vis_tol = float(surface["visibility_tolerance"])
-    depth = np.load(root / record["depth_path"], allow_pickle=False)
+    depth = load_depth(root / record["depth_path"])
     arrays = dict(
         format_version=np.int64(FORMAT_VERSION), data_kind="grasp_contact", coordinate_frame="sam_camera",
         points_camera=transform_points(points, transform).astype(np.float32),

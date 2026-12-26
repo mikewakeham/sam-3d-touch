@@ -134,8 +134,8 @@ def load_input_visualizations(args, previous=None):
     if record.get('pointmap_path'):
         points = np.load(resolve(dataset_root, record['pointmap_path']), allow_pickle=False)
     else:
-        from data_generation.general.pointmaps import depth_to_pointmap
-        points = depth_to_pointmap(np.load(resolve(dataset_root, record['depth_path']), allow_pickle=False), K)
+        from data_generation.general.pointmaps import depth_to_pointmap, load_depth
+        points = depth_to_pointmap(load_depth(resolve(dataset_root, record['depth_path'])), K)
     valid = np.isfinite(points).all(axis=-1) & (rgba[..., 3] > 0)
     if not valid.any():
         raise ValueError('Input pointmap has no valid foreground points')
