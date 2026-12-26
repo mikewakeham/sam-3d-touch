@@ -21,9 +21,9 @@ MANO (the template has faces): the hand is the view's smooth MANO surface, and t
 same contact as hand_points_* arrays: skin samples within the tolerance of the object, up to --points by
 farthest-point sampling, with each one's distance to the object.
 
---hand-side (MANO, after a normal run): writes that hand side as its own touch file per view,
-<view>/touch_grasp_contact_hand.npz, in the layout of the object-side one (points_camera are the skin points), with
-its own manifests and failures file, so training reads it like any grasp-contact data. Existing files are not changed.
+MANO also gets that hand side as its own touch file per view, <view>/touch_grasp_contact_hand.npz, in the layout of
+the object-side one (points_camera are the skin points), with its own manifests and failures file, so training reads
+it like any grasp-contact data. --hand-side writes only these, for a dataset whose touch files already exist.
 
 Writes <view>/touch_grasp_contact.npz next to full_surface.npz and generated_data/samples_touch_grasp_contact.jsonl
 (+ _camframe.jsonl when samples_camframe.jsonl exists). Views with no confirmed contact are listed in
@@ -340,6 +340,18 @@ def save_hand_side(path, hand_path):
     temporary.replace(hand_path)
 
 
+def hand_side_file(record, root, path, args):
+    """<view>/touch_grasp_contact_hand.npz from the view's touch file, with joint inputs under --joint-pointmap."""
+    hand_path = path.with_name(f"{HAND_NAME}.npz")
+    if not hand_path.exists() or args.overwrite:
+        save_hand_side(path, hand_path)
+    with np.load(hand_path, allow_pickle=False) as saved:
+        joint = "joint_points_pre_encoder" in saved.files
+    if args.joint_pointmap and not joint:
+        save_joint(record, root, hand_path, args, candidates=False)
+    return hand_path
+
+
 def save_joint(record, root, path, args, candidates=True):
     """make_touch_data.py's save_joint + joint_arrays for one touch set: the view's image and pointmap preprocessed as
     training does, 1024 farthest-point pointmap points, then the first 7168 touch points (saved in farthest-point
@@ -416,23 +428,21 @@ def make_object(task):
     device = WORKER["device"]
     tmpl = WORKER["template"]
     outputs, failures, timings = [], [], []
+    hand_outputs, hand_failures = [], []
     obj = None
     views = None
+
+    def hand_side_view(record, path):  # MANO: the hand side as its own touch file, listed separately
+        try:
+            hand_path = hand_side_file(record, root, path, args)
+            hand_outputs.append(dict(record, touch_path=str(hand_path.relative_to(root))))
+        except Exception as error:
+            hand_failures.append(dict(sample_id=record["sample_id"], reason=f"{type(error).__name__}: {error}"))
+
     for record in records:
         path = (root / record["full_surface_path"]).with_name(f"{NAME}.npz")
         if args.hand_side:
-            hand_path = path.with_name(f"{HAND_NAME}.npz")
-            try:
-                if not hand_path.exists() or args.overwrite:
-                    save_hand_side(path, hand_path)
-                with np.load(hand_path, allow_pickle=False) as saved:
-                    joint = "joint_points_pre_encoder" in saved.files
-                if args.joint_pointmap and not joint:
-                    save_joint(record, root, hand_path, args, candidates=False)
-            except Exception as error:
-                failures.append(dict(sample_id=record["sample_id"], reason=f"{type(error).__name__}: {error}"))
-                continue
-            outputs.append(dict(record, touch_path=str(hand_path.relative_to(root))))
+            hand_side_view(record, path)
             continue
         if path.exists() and not args.overwrite:
             if args.joint_pointmap and not has_joint(path):
@@ -442,6 +452,8 @@ def make_object(task):
                     failures.append(dict(sample_id=record["sample_id"], reason=f"joint: {type(error).__name__}: {error}"))
                     continue
             outputs.append(dict(record, touch_path=str(path.relative_to(root))))
+            if "faces" in tmpl:
+                hand_side_view(record, path)
             continue
         started = time.perf_counter()
         if obj is None:
@@ -466,7 +478,9 @@ def make_object(task):
             continue
         outputs.append(dict(record, touch_path=str(path.relative_to(root))))
         timings.append(dict(sample_id=record["sample_id"], seconds=time.perf_counter() - started, **stats))
-    return outputs, failures, timings
+        if "faces" in tmpl:
+            hand_side_view(record, path)
+    return outputs, failures, timings, hand_outputs, hand_failures
 
 
 WORKER = {}
@@ -539,13 +553,18 @@ def main(argv=None):
     template = args.data_root / "grasp_views" / "hand_template.npz"
     print(f"Processing {len(groups)} objects ({sum(map(len, groups.values()))} views) on {args.workers} workers", flush=True)
     outputs, failures, timings = [], [], []
+    hand_outputs, hand_failures = [], []
     started = time.monotonic()
     tasks = [(args, rows) for rows in groups.values()]
     with mp.get_context("spawn").Pool(args.workers, initializer=init_worker, initargs=(template, args.device)) as pool:
-        for i, (out, fail, timing) in enumerate(pool.imap_unordered(make_object, tasks), 1):
+        for i, (out, fail, timing, hand_out, hand_fail) in enumerate(pool.imap_unordered(make_object, tasks), 1):
             outputs += out
             failures += fail
             timings += timing
+            hand_outputs += hand_out
+            hand_failures += hand_fail
+            if args.hand_side:
+                out, fail = hand_out, hand_fail
             elapsed = time.monotonic() - started
             eta = elapsed / i * (len(tasks) - i)
             print(f"[{i}/{len(tasks)}] elapsed={format_time(elapsed)} eta={format_time(eta)} "
@@ -559,12 +578,15 @@ def main(argv=None):
         for f in failures:
             print("no contact:", json.dumps(f), flush=True)
         return
-    name = HAND_NAME if args.hand_side else NAME
-    path = generated / f"{name}_failures.json"
-    path.write_text(json.dumps(sorted(failures, key=lambda f: f["sample_id"]), indent=1) + "\n")
-    print(f"{len(failures)} views without touch (no confirmed contact, or an error; reasons in {path})", flush=True)
-    write_manifest(generated / "samples.jsonl", generated / f"samples_{name}.jsonl", outputs)
-    write_manifest(generated / "samples_camframe.jsonl", generated / f"samples_{name}_camframe.jsonl", outputs)
+    results = [] if args.hand_side else [(NAME, outputs, failures)]
+    if hand_outputs or hand_failures:  # MANO: the hand-side files have their own manifests
+        results.append((HAND_NAME, hand_outputs, hand_failures))
+    for name, done, failed in results:
+        path = generated / f"{name}_failures.json"
+        path.write_text(json.dumps(sorted(failed, key=lambda f: f["sample_id"]), indent=1) + "\n")
+        print(f"{name}: {len(failed)} views without touch (no confirmed contact, or an error; reasons in {path})", flush=True)
+        write_manifest(generated / "samples.jsonl", generated / f"samples_{name}.jsonl", done)
+        write_manifest(generated / "samples_camframe.jsonl", generated / f"samples_{name}_camframe.jsonl", done)
 
 
 if __name__ == "__main__":
