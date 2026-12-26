@@ -21,6 +21,10 @@ MANO (the template has faces): the hand is the view's smooth MANO surface, and t
 same contact as hand_points_* arrays: skin samples within the tolerance of the object, up to --points by
 farthest-point sampling, with each one's distance to the object.
 
+--hand-side (MANO, after a normal run): writes that hand side as its own touch file per view,
+<view>/touch_grasp_contact_hand.npz, in the layout of the object-side one (points_camera are the skin points), with
+its own manifests and failures file, so training reads it like any grasp-contact data. Existing files are not changed.
+
 Writes <view>/touch_grasp_contact.npz next to full_surface.npz and generated_data/samples_touch_grasp_contact.jsonl
 (+ _camframe.jsonl when samples_camframe.jsonl exists). Views with no confirmed contact are listed in
 generated_data/touch_grasp_contact_failures.json and left out of the manifests.
@@ -46,6 +50,7 @@ from sample_full_surface import classify_visibility, sam_camera_transform, trans
 wp.config.quiet = True
 CONTACT_THRE = 0.002  # Dexonomy's contact distance in metres, as select_grasp_views.py
 NAME = "touch_grasp_contact"
+HAND_NAME = "touch_grasp_contact_hand"
 FORMAT_VERSION = 1
 JOINT_TOUCH_POINTS = 7168  # as make_touch_data.py --joint-pointmap: 1024 pointmap + 7168 touch points
 JOINT_KEYS = ("joint_points_camera", "joint_points_pre_encoder", "joint_pointmap_candidates_camera",
@@ -320,7 +325,22 @@ def has_joint(path):
         return all(key in saved.files for key in JOINT_KEYS)
 
 
-def save_joint(record, root, path, args):
+def save_hand_side(path, hand_path):
+    """The hand side of a MANO view's touch file as a touch file of its own."""
+    with np.load(path, allow_pickle=False) as saved:
+        if "hand_points_camera" not in saved.files or len(saved["hand_points_camera"]) == 0:
+            raise NoContact("no hand-side touch points")
+        arrays = {key: saved[key] for key in ("format_version", "data_kind", "coordinate_frame", "part_names",
+                                              "visibility_tolerance", "tolerance", "seed", "mesh_sha256")}
+        arrays.update(points_camera=saved["hand_points_camera"], points_object=saved["hand_points_object"],
+                      part_index=saved["hand_part_index"], point_visibility=saved["hand_point_visibility"],
+                      distance=saved["hand_distance"], side="hand")
+    temporary = hand_path.with_name(f".{hand_path.stem}.tmp.npz")
+    np.savez_compressed(temporary, **arrays)
+    temporary.replace(hand_path)
+
+
+def save_joint(record, root, path, args, candidates=True):
     """make_touch_data.py's save_joint + joint_arrays for one touch set: the view's image and pointmap preprocessed as
     training does, 1024 farthest-point pointmap points, then the first 7168 touch points (saved in farthest-point
     order; repeated cyclically when a view has fewer), in the pointmap's normalized frame. Adds the joint arrays to
@@ -383,6 +403,8 @@ def save_joint(record, root, path, args):
                       joint_pointmap_scale=inputs["pointmap_scale"][0].float().cpu().numpy(),
                       joint_pointmap_shift=inputs["pointmap_shift"][0].float().cpu().numpy(),
                       joint_source_sha256=fingerprint)
+    if not candidates:  # every pointmap pixel: most of the file, and only the viewer reads it
+        del arrays["joint_pointmap_candidates_camera"]
     temporary = path.with_name(f".{path.stem}.tmp.npz")
     np.savez_compressed(temporary, **arrays)
     temporary.replace(path)
@@ -398,6 +420,20 @@ def make_object(task):
     views = None
     for record in records:
         path = (root / record["full_surface_path"]).with_name(f"{NAME}.npz")
+        if args.hand_side:
+            hand_path = path.with_name(f"{HAND_NAME}.npz")
+            try:
+                if not hand_path.exists() or args.overwrite:
+                    save_hand_side(path, hand_path)
+                with np.load(hand_path, allow_pickle=False) as saved:
+                    joint = "joint_points_pre_encoder" in saved.files
+                if args.joint_pointmap and not joint:
+                    save_joint(record, root, hand_path, args, candidates=False)
+            except Exception as error:
+                failures.append(dict(sample_id=record["sample_id"], reason=f"{type(error).__name__}: {error}"))
+                continue
+            outputs.append(dict(record, touch_path=str(hand_path.relative_to(root))))
+            continue
         if path.exists() and not args.overwrite:
             if args.joint_pointmap and not has_joint(path):
                 try:
@@ -484,6 +520,8 @@ def main(argv=None):
     parser.add_argument("--joint-pointmap", action="store_true", help="Also save fixed 1024-pointmap + 7168-touch "
                         "inputs (as make_touch_data.py); existing touch files only get these added")
     parser.add_argument("--pipeline-config", type=Path, default=Path("checkpoints/hf/pipeline.yaml"))
+    parser.add_argument("--hand-side", action="store_true", help="MANO: write the hand side of existing touch files "
+                        "as touch_grasp_contact_hand.npz with its own manifests")
     args = parser.parse_args(argv)
     if args.points < 1 or args.hand_samples < 1 or args.gap < 0 or not 0 <= args.min_part_share <= 1:
         parser.error("Need positive --points/--hand-samples, --gap >= 0, 0 <= --min-part-share <= 1")
@@ -521,11 +559,12 @@ def main(argv=None):
         for f in failures:
             print("no contact:", json.dumps(f), flush=True)
         return
-    path = generated / f"{NAME}_failures.json"
+    name = HAND_NAME if args.hand_side else NAME
+    path = generated / f"{name}_failures.json"
     path.write_text(json.dumps(sorted(failures, key=lambda f: f["sample_id"]), indent=1) + "\n")
     print(f"{len(failures)} views without touch (no confirmed contact, or an error; reasons in {path})", flush=True)
-    write_manifest(generated / "samples.jsonl", generated / f"samples_{NAME}.jsonl", outputs)
-    write_manifest(generated / "samples_camframe.jsonl", generated / f"samples_{NAME}_camframe.jsonl", outputs)
+    write_manifest(generated / "samples.jsonl", generated / f"samples_{name}.jsonl", outputs)
+    write_manifest(generated / "samples_camframe.jsonl", generated / f"samples_{name}_camframe.jsonl", outputs)
 
 
 if __name__ == "__main__":
