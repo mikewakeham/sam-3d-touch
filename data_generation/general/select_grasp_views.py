@@ -54,6 +54,9 @@ SETTINGS = ("num_views", "candidates", "stats_res", "margin", "visibility_tolera
 def object_id(path, root):
     """make_data.get_objects naming: <sanitized stem>-<sha256(relative path)[:12]>."""
     import hashlib
+    if root not in path.parents:  # preprocessed from another copy of the objects folder: same file under root
+        tails = [root.joinpath(*path.parts[i:]) for i in range(1, len(path.parts))]
+        path = next(tail for tail in tails if tail.is_file())
     relative = path.relative_to(root).as_posix()
     name = re.sub(r"[^A-Za-z0-9_-]+", "_", path.stem).strip("_")[:64] or "object"
     return f"{name}-{hashlib.sha256(relative.encode()).hexdigest()[:12]}", relative
