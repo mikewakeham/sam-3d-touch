@@ -16,7 +16,7 @@ set -euo pipefail
 cd /n/holylabs/qianqian_lab/Lab/mwakeham/visuotactile-objects/sam-3d-touch
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
-toys4k_assets=/n/netscratch/qianqian_lab/Lab/mwakeham/toys4k/raw/extracted
+toys4k_assets=/n/lab_storage/qianqian_lab/Lab/mwakeham/datasets/toys4k
 if [[ -d "$toys4k_assets/toys4k_blend_files" ]]; then
     toys4k_assets="$toys4k_assets/toys4k_blend_files"
 fi
