@@ -8,7 +8,6 @@ VECSETX_CHECKPOINTS = {
     "learnable": "/n/home12/mwakeham/.cache/huggingface/hub/models--Zbalpha--VecSetX/snapshots/5fb84917189d2bee8392404f833f42ca5c067e0b/learnable_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-125.pth",
     "point": "/n/home12/mwakeham/.cache/huggingface/hub/models--Zbalpha--VecSetX/snapshots/3f82c587b66a45b33b257be1090ea00372ae9388/point_vec1024x32_dim1024_depth24_sdf_nb/checkpoint-110.pth",
 }
-PLACEMENTS = (None, "fourier", "raw", "global")
 
 
 def make_vecsetx(query_type="learnable"):
@@ -63,35 +62,6 @@ def checkpoint_encoder_config(config, state_dict, prefix):
     return config
 
 
-class Placement(nn.Module):
-    """Zero-initialized MLP from a token's pointmap-frame position to an offset added to the token.
-    fourier: VecSetX PointEmbed sin/cos of position / 16 (periods 32 to 0.125) plus the position; raw: the position
-    alone (Point-MAE); global: the hand's box centre with Fourier features plus its log radius, the same for all tokens."""
-
-    def __init__(self, kind, output_dim, bands=9):
-        super().__init__()
-        from .vecsetx.utils import PointEmbed
-        self.kind = kind
-        self.embed = PointEmbed.embed
-        if kind != "raw":
-            self.register_buffer("basis", PointEmbed(hidden_dim=6 * bands).basis, persistent=False)
-        input_dim = 3 + (0 if kind == "raw" else 6 * bands) + (kind == "global")
-        self.mlp = FeedForward(dim=input_dim, hidden_dim=output_dim, output_dim=output_dim)
-        nn.init.zeros_(self.mlp.w2.weight)  # ControlNet-style: starts as exactly no change
-
-    def forward(self, positions, radius):
-        # High-frequency phases reach hundreds of radians, beyond bf16 precision.
-        with torch.autocast(positions.device.type, enabled=False):
-            positions = positions.float()
-            if self.kind == "raw":
-                return self.mlp(positions)
-            positions = positions / 16
-            features = [self.embed(positions, self.basis), positions]
-            if self.kind == "global":
-                features.append(radius.float().log())
-            return self.mlp(torch.cat(features, dim=-1))
-
-
 class TouchEncoder(nn.Module):
     def __init__(
         self,
@@ -102,7 +72,6 @@ class TouchEncoder(nn.Module):
         pretrained=True,
         encoder_checkpoint=None,
         query_type="learnable",
-        placement=None,
     ):
         super().__init__()
 
@@ -123,12 +92,10 @@ class TouchEncoder(nn.Module):
             raise ValueError("Decoder features are only supported for VecSetX")
         if self.encoder_checkpoint and not self.pretrained:
             raise ValueError("An encoder checkpoint cannot be used with random initialization")
-        if query_type not in VECSETX_CHECKPOINTS or placement not in PLACEMENTS:
-            raise ValueError(f"Unknown query type {query_type!r} or placement {placement!r}")
-        if (query_type == "point" or placement is not None) and (encoder_name != "vecsetx" or self.use_learn):
-            raise ValueError("Point queries and placement are only supported for VecSetX encoder features")
-        if placement in ("fourier", "raw") and query_type != "point":
-            raise ValueError("Per-token placement needs point queries, whose seeds give each token a position")
+        if query_type not in VECSETX_CHECKPOINTS:
+            raise ValueError(f"Unknown query type {query_type!r}")
+        if query_type == "point" and (encoder_name != "vecsetx" or self.use_learn):
+            raise ValueError("Point queries are only supported for VecSetX encoder features")
         self.query_type = query_type
         self.encoder = make_vecsetx(query_type) if encoder_name == "vecsetx" else config["constructor"]()
         self.num_points = getattr(self.encoder, "num_inputs", None)
@@ -157,7 +124,6 @@ class TouchEncoder(nn.Module):
 
         self.touch_embedding = nn.Parameter(torch.empty(1, 1, output_dim))
         nn.init.normal_(self.touch_embedding, mean=0.0, std=1.0 / output_dim**0.5)
-        self.placement = Placement(placement, output_dim) if placement is not None else None
 
         self.set_trainable(trainable)
 
@@ -202,12 +168,9 @@ class TouchEncoder(nn.Module):
             config["encoder_checkpoint"] = self.encoder_checkpoint
         if self.query_type != "learnable":
             config["query_type"] = self.query_type
-        if self.placement is not None:
-            config["placement"] = self.placement.kind
         return config
 
-    def forward(self, points, point_mask=None, placement_points=None, use_placement=True):
-        """placement_points: take the placement from this other cloud instead (validation checks)."""
+    def forward(self, points, point_mask=None):
         channels = 6 if self.requires_normals else 3
         if points.ndim != 3 or points.shape[-1] != channels:
             raise ValueError(f"Expected points shaped [B, N, {channels}], got {tuple(points.shape)}")
@@ -225,18 +188,7 @@ class TouchEncoder(nn.Module):
             tokens = self.encoder.encode(points, point_mask)["x"]
         if self.use_learn:
             tokens = self.encoder.learn(tokens)
-        tokens = self.output_projection(tokens) + self.touch_embedding
-        if self.placement is None or not use_placement:
-            return tokens
-        if placement_points is not None:
-            points, point_mask, shifts, scales = self.prepare_points(placement_points)
-            seeds = self.sample_seeds(points, point_mask) if self.placement.kind != "global" else None
-        # Undo the VecSetX normalization: seeds (or the box centre) back in the input frame.
-        if self.placement.kind == "global":
-            positions = shifts[:, None]
-        else:
-            positions = seeds / scales[:, None] + shifts[:, None]
-        return tokens + self.placement(positions, 1 / scales[:, None])
+        return self.output_projection(tokens) + self.touch_embedding
 
     def sample_seeds(self, points, point_mask):
         """VecSetX point queries: farthest-point seeds of the normalized cloud, random start only in training (as
