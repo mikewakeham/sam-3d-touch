@@ -105,8 +105,14 @@ def attention_share(model, new_tokens, enabled):
             handle.remove()
 
 
+def check_visual_disabled(prepared):
+    visual, = prepared["condition_args"]
+    if prepared["condition_kwargs"] or torch.count_nonzero(visual).item():
+        raise RuntimeError("Expected only zero visual tokens for --no-visual")
+
+
 @torch.no_grad()
-def validate(model, pipeline, loader, device, precision, distributed, attention_batches=2):
+def validate(model, pipeline, loader, device, precision, distributed, attention_batches=2, no_visual=False):
     """Returns (rows, attention): one row per view, and per-block attention shares from the first few batches.
 
     Each view is noised to a fixed timestep with fixed noise and predicted twice: with its own extra tokens and with
@@ -118,6 +124,8 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
     previous_tokens, previous_objects = None, []
     for batch_index, batch in enumerate(loader):
         prepared = prepare(pipeline, batch, conditioner, device, precision)
+        if no_visual and batch_index == 0:
+            check_visual_disabled(prepared)
         targets = prepared["targets"]
         sample_ids = list(batch["sample_id"])
         objects = [sample_id.rsplit("_", 1)[0] for sample_id in sample_ids]
@@ -128,6 +136,8 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
 
         with train.amp(device, precision):
             tokens = model.tokens(prepared["conditioner_input"])
+            if no_visual and batch_index == 0 and tokens is not None and not torch.isfinite(tokens).all():
+                raise RuntimeError("Non-finite conditioning tokens")
             count = 0 if tokens is None else tokens.shape[1]
             with attention_share(model, count, batch_index < attention_batches and count > 0) as shares:
                 prediction = predict(model, x_t, t, prepared, tokens)
@@ -174,6 +184,15 @@ def summarize(rows, attention):
         return sum(values) / len(values)
 
     metrics = {"loss/val": mean(row["loss"] for row in rows), "val/views": len(rows)}
+    for i in range(5):
+        group = [row for row in rows if min(int(row["t"] * 5), 4) == i]
+        if group:
+            prefix = f"val_t{i * 20}_{(i + 1) * 20}"
+            metrics[f"{prefix}/views"] = len(group)
+            metrics[f"{prefix}/loss"] = mean(row["loss"] for row in group)
+            gaps = [row["loss_shuffled"] - row["loss"] for row in group if "loss_shuffled" in row]
+            if gaps:
+                metrics[f"{prefix}/shuffle_gap"] = mean(gaps)
     paired = [row for row in rows if "loss_shuffled" in row]
     if paired:
         metrics.update({

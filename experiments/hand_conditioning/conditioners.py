@@ -12,6 +12,7 @@ class Conditioner(nn.Module):
     forward(x): tokens [B, N, 1024], appended after the image/pointmap tokens. None = no extra tokens.
     """
     data_options = {"include_touch": False}
+    raw_contact = False
 
     @staticmethod
     def load(record, root):
@@ -42,6 +43,16 @@ class Contact(Conditioner):
 
     def forward(self, x):
         return self.encoder(*x)
+
+
+class ContactOnly(Contact):
+    """Hand-side camera points, normalized only by VecSetX. No visible surface or pointmap frame."""
+    data_options = {"include_touch": True, "joint_pointmap": False}
+    raw_contact = True
+
+    def prepare(self, batch, prepared):
+        device = prepared["targets"]["shape"].device
+        return tuple(batch[key].to(device, non_blocking=True) for key in ("touch_xyz", "touch_mask"))
 
 
 class Joints(Conditioner):

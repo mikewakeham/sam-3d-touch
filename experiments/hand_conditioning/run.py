@@ -1,4 +1,4 @@
-"""Short screening run for one conditioning method, starting from the trained pointmap baseline."""
+"""Short screening run for one conditioning method, starting from SAM 3D or a pointmap checkpoint."""
 import argparse
 import copy
 import json
@@ -19,7 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 import train
 from dataloader import load_data_config
 from experiments.hand_conditioning import diagnostics
-from experiments.hand_conditioning.conditioners import CONDITIONERS
+from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly
 from experiments.hand_conditioning.data import build_loader, prepare
 
 
@@ -27,7 +27,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--conditioner", choices=sorted(CONDITIONERS), required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--init", type=Path, required=True, help="Pointmap-only checkpoint to start from")
+    parser.add_argument("--init", type=Path, help="Optional pointmap checkpoint over pretrained SAM 3D")
+    parser.add_argument("--no-visual", action="store_true", help="Zero visual tokens and omit visible points from contact")
     parser.add_argument("--data-config", type=Path, default="configs/objaverse_oa_mano_v1/data_contact_hand.yaml")
     parser.add_argument("--pipeline-config", type=Path, default="checkpoints/hf/pipeline.yaml")
     parser.add_argument("--resume", action="store_true", help="Continue from last.pt in the output folder")
@@ -117,8 +118,9 @@ def main():
     np.random.seed(seed + rank)
     torch.manual_seed(seed + rank)
 
-    pipeline = train.build_stage1_pipeline(args.pipeline_config, device)
-    conditioner = CONDITIONERS[args.conditioner](pipeline.backbone.cond_channels).to(device)
+    pipeline = train.build_stage1_pipeline(args.pipeline_config, device, no_visual=args.no_visual)
+    factory = ContactOnly if args.no_visual and args.conditioner == "contact" else CONDITIONERS[args.conditioner]
+    conditioner = factory(pipeline.backbone.cond_channels).to(device)
     model = Model(pipeline.ss_generator, conditioner, args.token_scale)
 
     train_loader = build_loader(data_config, type(conditioner), args.batch_size, args.workers,
@@ -136,7 +138,9 @@ def main():
         optimizer.add_param_group({"params": conditioner_parameters, "lr": args.learning_rate, "name": "conditioner"})
         parameters = parameters + conditioner_parameters
 
-    loaded, fresh, step_offset = load_init(model, args.init)
+    step_offset = 0
+    if args.init is not None:
+        loaded, fresh, step_offset = load_init(model, args.init)
     reference = diagnostics.snapshot_cross_attention(model) if main_process else None
     step, wandb_id = 0, None
     if args.resume:
@@ -167,8 +171,12 @@ def main():
         run.define_metric("global_step")
         run.define_metric("*", step_metric="global_step")
         print(f"conditioner: {args.conditioner}")
-        print(f"initialized from {args.init} (step {step_offset}): {loaded} weights from the checkpoint, "
-              f"{fresh} fresh (conditioner)")
+        if args.init is None:
+            print("initialized from pretrained SAM 3D")
+        else:
+            print(f"initialized from {args.init} (step {step_offset}): {loaded} weights from the checkpoint, "
+                  f"{fresh} fresh (conditioner)")
+        print(f"visual tokens disabled: {args.no_visual}, conditioner class: {type(conditioner).__name__}")
         print(f"train views: {len(train_loader.dataset)}; val views: {len(val_loader.dataset)}; "
               f"global batch size: {args.batch_size * world_size}")
         if args.resume:
@@ -185,7 +193,7 @@ def main():
     def validate():
         start = time.perf_counter()
         rows, attention = diagnostics.validate(
-            raw_model, pipeline, val_loader, device, args.precision, distributed)
+            raw_model, pipeline, val_loader, device, args.precision, distributed, no_visual=args.no_visual)
         if not main_process:
             return
         with open(args.output_dir / "val_per_view.jsonl", "a") as file:
@@ -219,8 +227,10 @@ def main():
         if distributed:
             train_loader.batch_sampler.sampler.set_epoch(epoch)
         train_loader.batch_sampler.start_batch = start_batch
-        for batch in train_loader:
+        for batch_index, batch in enumerate(train_loader, start=start_batch):
             prepared = prepare(pipeline, batch, conditioner, device, args.precision)
+            if args.no_visual and batch_index == start_batch:
+                diagnostics.check_visual_disabled(prepared)
             optimizer.zero_grad(set_to_none=True)
             with train.amp(device, args.precision):
                 loss = model(prepared["targets"], prepared["condition_args"], prepared["condition_kwargs"],

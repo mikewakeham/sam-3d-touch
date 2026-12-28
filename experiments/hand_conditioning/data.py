@@ -6,7 +6,8 @@ import torch
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler, SequentialSampler
 
 import train
-from dataloader import DistributedEvalSampler, ResumableBatchSampler, TouchDataset, collate_touch_batch
+from experiments.hand_conditioning.conditioners import Conditioner
+from dataloader import build_dataloader, DistributedEvalSampler, ResumableBatchSampler, TouchDataset, collate_touch_batch
 
 
 # Dexonomy's MANO hand: the saved bodies that are the 16 MANO joints (wrist, then 3 each for index, middle, pinky,
@@ -49,8 +50,10 @@ class ConditionerDataset(Dataset):
 def prepare(pipeline, batch, conditioner, device, precision):
     """train.prepare_batch (image/pointmap tokens, targets, contact points) plus the conditioner's own input."""
     options = conditioner.data_options
+    # ContactOnly reads raw points from the batch. Skip train.py's pointmap normalization.
+    use_touch = options.get("include_touch", False) and not conditioner.raw_contact
     targets, condition_args, condition_kwargs, touch_xyz, touch_mask, inputs = train.prepare_batch(
-        pipeline, batch, device, precision, options.get("include_touch", False),
+        pipeline, batch, device, precision, use_touch,
         joint_pointmap=options.get("joint_pointmap", False), return_inputs=True,
     )
     prepared = {
@@ -64,7 +67,10 @@ def prepare(pipeline, batch, conditioner, device, precision):
 
 
 def build_loader(config, conditioner_class, batch_size, workers, shuffle, distributed):
-    """Same samplers as dataloader.build_dataloader: seeded shuffle for training, contiguous shards for validation."""
+    """Use the regular loader unless the conditioner needs extra per-view fields."""
+    if conditioner_class.load is Conditioner.load:
+        return build_dataloader(config, batch_size, workers, shuffle=shuffle, distributed=distributed,
+                                **conditioner_class.data_options)
     dataset = ConditionerDataset(config, conditioner_class)
     seed = int(config.get("seed", 0))
     generator = torch.Generator().manual_seed(seed)
