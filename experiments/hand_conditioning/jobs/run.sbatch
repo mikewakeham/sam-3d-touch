@@ -17,20 +17,22 @@ export OMP_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
 export WANDB_RUN_GROUP=hand_conditioning
 
-# sbatch experiments/hand_conditioning/jobs/run.sbatch none --no-visual
-# sbatch experiments/hand_conditioning/jobs/run.sbatch contact --token-scale 4.7 --learning-rate 3e-4
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_vecsetx
+# Start from pretrained SAM 3D unless --init-pointmap is requested.
 conditioner=${1:?Specify a conditioner}
 shift
-# The run's name is the conditioner plus any extra flags: mano_v1_hc_contact_scale4.7_lr3e-4
-# Keep legacy visual runs on the pointmap checkpoint. No-visual controls start from SAM 3D.
-init=(--init outputs/objaverse_oa_mano_v1/mano_v1_pointmap/last.pt)
+train_args=()
 name_args=()
 for arg in "$@"; do
-  case "$arg" in
-    --resume) continue ;;
-    --no-visual) init=() ;;
-  esac
-  name_args+=("$arg")
+  if [[ "$arg" == --init-pointmap ]]; then
+    train_args+=(--init outputs/objaverse_oa_mano_v1/mano_v1_pointmap/last.pt)
+  else
+    train_args+=("$arg")
+  fi
+  if [[ "$arg" != --resume ]]; then
+    name_args+=("$arg")
+  fi
 done
 flags=$(printf '%s' "${name_args[*]}" | sed 's/ --/_/g; s/^--//; s/ //g')
 flags=$(printf '%s' "$flags" | sed 's/learning-rate/lr/; s/token-scale/scale/')
@@ -43,11 +45,10 @@ scontrol update JobId="$SLURM_JOB_ID" JobName="$name"
 /n/holylabs/qianqian_lab/Lab/mwakeham/.conda/envs/sam3d-objects/bin/torchrun --standalone --nproc_per_node=4 experiments/hand_conditioning/run.py \
   --conditioner "$conditioner" \
   --output-dir "experiments/hand_conditioning/outputs/$name" \
-  "${init[@]}" \
   --pipeline-config checkpoints/hf/pipeline.yaml \
   --data-config configs/objaverse_oa_mano_v1/data_contact_hand.yaml \
   --batch-size 4 \
   --workers 8 \
   --val-workers 2 \
   --max-steps 10000 \
-  --val-every 1000 "$@"
+  --val-every 1000 "${train_args[@]}"
