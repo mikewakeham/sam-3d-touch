@@ -203,6 +203,7 @@ def main():
     conditioner.train()
     epoch, start_batch = divmod(step, len(train_loader))
     log_start = time.perf_counter()
+    total_loss, total_samples = 0.0, 0
     while step < args.max_steps:
         if distributed:
             train_loader.batch_sampler.sampler.set_epoch(epoch)
@@ -215,18 +216,24 @@ def main():
                              prepared["conditioner_input"])
             loss.backward()
             step += 1
-            should_log = main_process and (step == 1 or step % args.log_every == 0)
-            gradients = diagnostics.gradient_norms(raw_model) if should_log else {}
+            batch_size = batch["target_shape"].shape[0]
+            total_loss += loss.item() * batch_size
+            total_samples += batch_size
+            should_log = step == 1 or step % args.log_every == 0
+            gradients = diagnostics.gradient_norms(raw_model) if should_log and main_process else {}
             if args.gradient_clip > 0:
                 torch.nn.utils.clip_grad_norm_(parameters, args.gradient_clip)
             optimizer.step()
 
             if should_log:
+                loss_sum, samples = train.aggregate(total_loss, total_samples, device, distributed)
+                total_loss, total_samples = 0.0, 0
+            if should_log and main_process:
                 seconds = time.perf_counter() - log_start
                 log_start = time.perf_counter()
-                samples = args.batch_size * world_size * (1 if step == 1 else args.log_every)
-                log({"loss/train": loss.item(), "performance/samples_per_second": samples / seconds, **gradients})
-                print(f"step {step}/{args.max_steps} loss {loss.item():.6f} "
+                mean_loss = loss_sum / samples
+                log({"loss/train": mean_loss, "performance/samples_per_second": samples / seconds, **gradients})
+                print(f"step {step}/{args.max_steps} loss {mean_loss:.6f} "
                       f"throughput {samples / seconds:.2f} samples/s", flush=True)
             if step % args.val_every == 0 or step == args.max_steps:
                 validate()
