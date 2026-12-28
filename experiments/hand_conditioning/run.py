@@ -185,7 +185,7 @@ def main():
         metrics["val/seconds"] = time.perf_counter() - start
         log(metrics)
         gap = f" shuffle_gap {metrics['val/shuffle_gap']:.6f}" if "val/shuffle_gap" in metrics else ""
-        print(f"step {step}/{args.max_steps} val_loss {metrics['val/loss']:.6f}{gap} "
+        print(f"step {step}/{args.max_steps} val_loss {metrics['loss/val']:.6f}{gap} "
               f"({metrics['val/seconds']:.0f} s)", flush=True)
 
     def save():

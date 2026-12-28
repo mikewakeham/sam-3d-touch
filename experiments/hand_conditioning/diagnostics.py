@@ -173,7 +173,7 @@ def summarize(rows, attention):
         values = list(values)
         return sum(values) / len(values)
 
-    metrics = {"val/loss": mean(row["loss"] for row in rows), "val/views": len(rows)}
+    metrics = {"loss/val": mean(row["loss"] for row in rows), "val/views": len(rows)}
     paired = [row for row in rows if "loss_shuffled" in row]
     if paired:
         metrics.update({
