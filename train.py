@@ -74,14 +74,8 @@ def parse_args():
     parser.add_argument("--vecsetx-learn", action="store_true",
                         help="Use frozen VecSetX decoder features before touch projection")
     parser.add_argument("--joint-pointmap", action="store_true")
-    parser.add_argument("--hand-points", action="store_true",
-                        help="Also condition on the settled hand's surface points (make_hand_points.py joint inputs)")
-    parser.add_argument("--hand-query", choices=["learnable", "point"], default="learnable",
-                        help="VecSetX query type for the hand encoder")
-    parser.add_argument("--hand-placement", choices=["none", "fourier", "raw", "global"], default="none",
-                        help="Add each hand token's pointmap-frame position (global: the hand's centre and size)")
-    parser.add_argument("--hand-check-batches", type=int, default=0,
-                        help="Per validation, losses with shuffled or unplaced hands on this many batches per GPU")
+    parser.add_argument("--touch-query", choices=["learnable", "point"], default="learnable",
+                        help="VecSetX query type for the touch encoder")
     parser.add_argument(
         "--local-rank", "--local_rank", type=int,
         default=int(os.environ.get("LOCAL_RANK", -1)),
@@ -89,8 +83,6 @@ def parse_args():
     args = parser.parse_args()
     if args.resume and args.init_pose_from_shape:
         parser.error("Use --resume or --init-pose-from-shape, not both")
-    if not args.hand_points and (args.hand_query != "learnable" or args.hand_placement != "none" or args.hand_check_batches):
-        parser.error("--hand-query, --hand-placement and --hand-check-batches require --hand-points")
     if args.init_pose_from_shape and args.wandb_id:
         parser.error("--init-pose-from-shape starts a separate W&B run; omit --wandb-id")
     if args.val_every < 0:
@@ -101,7 +93,7 @@ def parse_args():
         args.epochs = None
     elif args.epochs < 1:
         parser.error("--epochs must be positive when --max-steps is not set")
-    if args.vecsetx_from_scratch and (not args.train_vecsetx or (args.no_touch and not args.hand_points) or args.vecsetx_learn):
+    if args.vecsetx_from_scratch and (not args.train_vecsetx or args.no_touch or args.vecsetx_learn):
         parser.error("--point-encoder-from-scratch requires --train-point-encoder, surface conditioning, and no --vecsetx-learn")
     if args.point_encoder != "vecsetx" and (args.vecsetx_learn or args.joint_pointmap or args.constant_touch or args.no_touch):
         parser.error("CraftsMan/TripoSG require full surfaces with normals; joint pointmap, constant touch, decoder features and --no-touch are unsupported")
@@ -271,11 +263,10 @@ class TouchTrainingModel(torch.nn.Module):
     def __init__(self, generator, touch_encoder=None, no_pointmap=False, oracle_point_frame=False,
                  visual_dropout=0.0, constant_touch=False, no_visual=False,
                  shared_pointmap_normalization=False, joint_pointmap_points=None,
-                 pose_training_config=None, hand_encoder=None):
+                 pose_training_config=None):
         super().__init__()
         self.generator = generator
         self.touch_encoder = touch_encoder
-        self.hand_encoder = hand_encoder
         self.pose_training_config = copy.deepcopy(pose_training_config)
         self.initialization = None
         self.last_detail_losses = {}
@@ -304,15 +295,6 @@ class TouchTrainingModel(torch.nn.Module):
             return self.touch_encoder.output_projection(features) + self.touch_encoder.touch_embedding
         return self.touch_encoder(touch_xyz, touch_mask)
 
-    def condition_tokens(self, touch_xyz, touch_mask, hand_xyz=None, hand_mask=None):
-        """Touch tokens, then hand tokens, appended after the image/pointmap tokens; None without either."""
-        tokens = []
-        if self.touch_encoder is not None:
-            tokens.append(self.get_touch_tokens(touch_xyz, touch_mask))
-        if self.hand_encoder is not None:
-            tokens.append(self.hand_encoder(hand_xyz, hand_mask))
-        return torch.cat(tokens, dim=1) if tokens else None
-
     def load_constant_touch(self, state):
         if not self.training_config["constant_touch"]:
             if state is not None:
@@ -326,8 +308,7 @@ class TouchTrainingModel(torch.nn.Module):
         self.constant_touch_features = features.detach().to(self.touch_encoder.touch_embedding.device)
         self.constant_touch_sample_id = state["sample_id"]
 
-    def forward(self, targets, condition_args, condition_kwargs, touch_xyz, touch_mask,
-                hand_xyz=None, hand_mask=None, visual_drop_mask=None):
+    def forward(self, targets, condition_args, condition_kwargs, touch_xyz, touch_mask, visual_drop_mask=None):
         if visual_drop_mask is not None:
             if len(condition_args) != 1 or condition_kwargs:
                 raise ValueError("Visual dropout expects a single precomputed visual-token context")
@@ -335,7 +316,7 @@ class TouchTrainingModel(torch.nn.Module):
             if visual_drop_mask.shape != (visual.shape[0],):
                 raise ValueError("Visual dropout mask must contain one decision per sample")
             condition_args = (visual.masked_fill(visual_drop_mask[:, None, None], 0),)
-        touch_tokens = self.condition_tokens(touch_xyz, touch_mask, hand_xyz, hand_mask)
+        touch_tokens = self.get_touch_tokens(touch_xyz, touch_mask)
         if touch_tokens is None:
             loss, details = self.generator.loss(targets, *condition_args, **condition_kwargs)
         else:
@@ -499,7 +480,7 @@ def check_pose_roundtrip(targets, camera_from_target, inputs, decoder):
 def prepare_batch(
     pipeline, batch, device, precision, use_touch, joint_pointmap=False,
     oracle_point_frame=False, shared_pointmap_normalization=False, use_normals=False,
-    return_inputs=False, fixed_joint_patches=True, use_hand=False,
+    return_inputs=False, fixed_joint_patches=True,
 ):
     inputs = preprocess_batch(
         pipeline, batch["image"], batch["pointmap"],
@@ -551,15 +532,6 @@ def prepare_batch(
                 # Keep the existing five-item batch interface; the new encoders take XYZ+normal.
                 touch_xyz = torch.cat((touch_xyz, normals), dim=-1)
 
-    hand_xyz = hand_mask = None
-    if use_hand:
-        # Saved joint hand inputs, checked against this batch's preprocessing as the joint touch inputs are.
-        for key in ('pointmap_scale', 'pointmap_shift'):
-            if not torch.allclose(batch['hand_joint_' + key].to(inputs[key]), inputs[key], atol=1e-5, rtol=1e-5):
-                raise ValueError('Saved joint hand preprocessing differs; regenerate hand points with the training pipeline config')
-        hand_xyz = batch['hand_xyz'].to(device, non_blocking=True)
-        hand_mask = torch.ones(hand_xyz.shape[:2], dtype=torch.bool, device=device)
-
     pose_config = getattr(pipeline, "pose_training_config", None)
     if pose_config is not None:
         from sam3d_objects.data.dataset.tdfy.pose_target import encode_pose_targets
@@ -582,8 +554,6 @@ def prepare_batch(
     else:
         targets = make_targets(shape, pipeline.backbone)
     result = targets, condition_args, condition_kwargs, touch_xyz, touch_mask
-    if use_hand:  # hand inputs only when requested, so existing five-item callers are unchanged
-        result = (*result, hand_xyz, hand_mask)
     return (*result, inputs) if return_inputs else result
 
 
@@ -650,7 +620,7 @@ def shape_path_module_groups(backbone):
     return groups
 
 
-def build_optimizer(touch_encoder, backbone, args, hand_encoder=None):
+def build_optimizer(touch_encoder, backbone, args):
     scope = resolve_train_scope(getattr(args, "train_scope", None), getattr(args, "cross_attention_scope", "full"))
     backbone.requires_grad_(False)
     backbone.train_scope = scope
@@ -660,12 +630,6 @@ def build_optimizer(touch_encoder, backbone, args, hand_encoder=None):
             "params": list(touch_encoder.get_trainable_parameters()),
             "lr": args.learning_rate,
             "name": "touch_encoder",
-        })
-    if hand_encoder is not None:
-        groups.append({
-            "params": list(hand_encoder.get_trainable_parameters()),
-            "lr": args.learning_rate,
-            "name": "hand_encoder",
         })
 
     if args.cross_attention_learning_rate > 0:
@@ -707,11 +671,10 @@ def trainable_state_dict(model):
     }
 
 
-def touch_adapter_state_dict(model, encoder_name="touch_encoder"):
+def touch_adapter_state_dict(model):
     prefixes = (
-        f"{encoder_name}.output_projection.",
-        f"{encoder_name}.touch_embedding",
-        f"{encoder_name}.placement.",
+        "touch_encoder.output_projection.",
+        "touch_encoder.touch_embedding",
     )
     return {
         name: parameter.detach().cpu()
@@ -761,15 +724,6 @@ def component_gradient_norms(model, include_parameters=False):
             "touch_embedding": (model.touch_encoder.touch_embedding,),
             f"{model.touch_encoder.encoder_name}_encoder": model.touch_encoder.encoder.parameters(),
         })
-    if model.hand_encoder is not None:
-        groups.update({
-            "hand_output_projection": model.hand_encoder.output_projection.parameters(),
-            "hand_embedding": (model.hand_encoder.touch_embedding,),
-            f"hand_{model.hand_encoder.encoder_name}_encoder": model.hand_encoder.encoder.parameters(),
-        })
-        if model.hand_encoder.placement is not None:
-            groups["hand_placement"] = model.hand_encoder.placement.parameters()
-            groups["hand_placement_output"] = model.hand_encoder.placement.mlp.w2.parameters()
     metrics = {}
     for name, parameters in groups.items():
         parameters = list(parameters)
@@ -813,18 +767,6 @@ def token_magnitudes(model, prepared=None, drop_mask=None, enabled=True, pipelin
     def encoder_hook(module, inputs, output):
         record('surface_conditioning', output)
 
-    def hand_projection_hook(module, inputs, output):
-        record('hand_before_projection', inputs[0])
-        record('hand_after_projection', output)
-
-    def hand_encoder_hook(module, inputs, output):
-        record('hand_conditioning', output)
-
-    def hand_placement_hook(module, inputs, output):
-        record('hand_placement', output)
-        metrics['tokens/hand_placement_to_token_rms'] = (
-            metrics['tokens/hand_placement_rms'] / max(metrics['tokens/hand_after_projection_rms'], 1e-12))
-
     def fuser_hook(module, inputs, output):
         # Channel compression mixes modalities, so separate final tokens no longer exist.
         if getattr(module, 'compression_projection_multiplier', 0) > 0:
@@ -860,11 +802,6 @@ def token_magnitudes(model, prepared=None, drop_mask=None, enabled=True, pipelin
             if model.touch_encoder is not None:
                 handles.append(model.touch_encoder.output_projection.register_forward_hook(projection_hook))
                 handles.append(model.touch_encoder.register_forward_hook(encoder_hook))
-            if model.hand_encoder is not None:
-                handles.append(model.hand_encoder.output_projection.register_forward_hook(hand_projection_hook))
-                handles.append(model.hand_encoder.register_forward_hook(hand_encoder_hook))
-                if model.hand_encoder.placement is not None:
-                    handles.append(model.hand_encoder.placement.register_forward_hook(hand_placement_hook))
         yield metrics
     finally:
         for handle in handles:
@@ -879,7 +816,7 @@ def load_trainable_state_dict(model, state_dict, shape_only=False):
     }
     if shape_only:
         parameters = {name: parameter for name, parameter in parameters.items()
-                      if name.startswith(("touch_encoder.", "hand_encoder."))
+                      if name.startswith("touch_encoder.")
                       or ".cross_attn.shape." in name or ".norm2.shape." in name}
     if parameters.keys() != state_dict.keys():
         raise ValueError("Checkpoint trainable parameters do not match this run")
@@ -917,9 +854,6 @@ def save_checkpoint(
         "touch_config": (
             model.touch_encoder.get_config() if model.touch_encoder is not None else None
         ),
-        "hand_config": (
-            model.hand_encoder.get_config() if model.hand_encoder is not None else None
-        ),
     }, path)
 
 
@@ -946,14 +880,10 @@ def load_checkpoint(path, model, optimizer, mode, cross_attention_scope="kv", tr
     touch_config = (
         model.touch_encoder.get_config() if model.touch_encoder is not None else None
     )
-    hand_config = (
-        model.hand_encoder.get_config() if model.hand_encoder is not None else None
-    )
     from sam3d_objects.model.backbone.dit.embedder.touch import checkpoint_encoder_config
     if (checkpoint["mode"] != mode
-            or checkpoint_encoder_config(checkpoint["touch_config"], checkpoint["model"], "touch_encoder.") != touch_config
-            or checkpoint_encoder_config(checkpoint.get("hand_config"), checkpoint["model"], "hand_encoder.") != hand_config):
-        raise ValueError("Checkpoint mode or touch/hand configuration does not match this run")
+            or checkpoint_encoder_config(checkpoint["touch_config"], checkpoint["model"], "touch_encoder.") != touch_config):
+        raise ValueError("Checkpoint mode or touch configuration does not match this run")
     load_trainable_state_dict(model, checkpoint["model"], shape_only=initialize)
     model.load_constant_touch(checkpoint.get("constant_touch"))
     if initialize:
@@ -1024,8 +954,6 @@ def train_epoch(
         loader.generator.manual_seed(seed + epoch)
     if raw_model.touch_encoder is not None:
         raw_model.touch_encoder.train()
-    if raw_model.hand_encoder is not None:
-        raw_model.hand_encoder.train()
 
     total_loss = 0.0
     total_samples = 0
@@ -1053,7 +981,6 @@ def train_epoch(
                 args.oracle_point_frame,
                 getattr(args, "shared_pointmap_normalization", False),
                 use_normals=bool(raw_model.touch_encoder is not None and getattr(raw_model.touch_encoder, "requires_normals", False)),
-                use_hand=raw_model.hand_encoder is not None,
             )
             optimizer.zero_grad(set_to_none=True)
             drop_mask = make_visual_drop_mask(
@@ -1159,41 +1086,10 @@ def train_epoch(
     return step
 
 
-@contextmanager
-def same_noise(generator, devices):
-    """Replay the flow-matching noise and time draws, so losses with different hand tokens are paired."""
-    state = generator.random_generator.get_state()
-    with torch.random.fork_rng(devices=devices):
-        yield
-    generator.random_generator.set_state(state)
-
-
-def hand_check_losses(model, prepared, other_hand, devices):
-    """Losses with the hand of another object, and with placement: the true hand placed as the other hand, or unplaced.
-    Each uses the same noise and time draws as the true-hand loss that follows."""
-    _, _, _, touch_xyz, touch_mask, hand_xyz, hand_mask = prepared
-    encoder = model.hand_encoder
-    variants = {"hand_shuffled": lambda: encoder(other_hand)}
-    if encoder.placement is not None:
-        variants["placement_shuffled"] = lambda: encoder(hand_xyz, hand_mask, placement_points=other_hand)
-        variants["placement_off"] = lambda: encoder(hand_xyz, hand_mask, use_placement=False)
-    losses = {}
-    for name, hand_tokens in variants.items():
-        with same_noise(model.generator, devices):
-            tokens = hand_tokens()
-            if model.touch_encoder is not None:
-                tokens = torch.cat((model.get_touch_tokens(touch_xyz, touch_mask), tokens), dim=1)
-            losses[name] = model.generator.loss(prepared[0], *prepared[1], touch_tokens=tokens, **prepared[2])[0]
-    return losses
-
-
 def validate(pipeline, model, loader, device, args, seed, distributed, rank):
     was_training = model.touch_encoder is not None and model.touch_encoder.training
     if model.touch_encoder is not None:
         model.touch_encoder.eval()
-    hand_was_training = model.hand_encoder is not None and model.hand_encoder.training
-    if model.hand_encoder is not None:
-        model.hand_encoder.eval()
 
     python_state = random.getstate()
     numpy_state = np.random.get_state()
@@ -1202,9 +1098,6 @@ def validate(pipeline, model, loader, device, args, seed, distributed, rank):
     total_samples = 0
     component_totals = (dict.fromkeys(("shape", "pose"), 0.0)
                         if model.pose_training_config else {})
-    check_batches = getattr(args, "hand_check_batches", 0) if model.hand_encoder is not None else 0
-    check_totals = {}
-    previous_hands = []  # two batches back: other objects, as validation keeps at most 8 views per object
 
     with torch.random.fork_rng(devices=cuda_devices):
         random.seed(seed + rank)
@@ -1219,22 +1112,12 @@ def validate(pipeline, model, loader, device, args, seed, distributed, rank):
                     args.oracle_point_frame,
                     getattr(args, "shared_pointmap_normalization", False),
                     use_normals=bool(model.touch_encoder is not None and getattr(model.touch_encoder, "requires_normals", False)),
-                    use_hand=model.hand_encoder is not None,
                 )
                 batch_size = batch["target_shape"].shape[0]
-                checks = {}
-                if check_batches:
-                    if len(previous_hands) == 2 and check_totals.get("samples", 0) < check_batches * args.batch_size:
-                        with amp(device, args.precision):
-                            checks = hand_check_losses(model, prepared, previous_hands[0][:batch_size], cuda_devices)
-                    previous_hands = previous_hands[-1:] + [prepared[5]]
                 with amp(device, args.precision):
                     loss = model(*prepared)
                 total_loss += loss.item() * batch_size
                 total_samples += batch_size
-                if checks:
-                    for name, value in {"true": loss, **checks, "samples": 1}.items():
-                        check_totals[name] = check_totals.get(name, 0.0) + float(value) * batch_size
                 for name in component_totals:
                     component_totals[name] += model.last_detail_losses[name].item() * batch_size
 
@@ -1242,8 +1125,6 @@ def validate(pipeline, model, loader, device, args, seed, distributed, rank):
     np.random.set_state(numpy_state)
     if was_training:
         model.touch_encoder.train()
-    if hand_was_training:
-        model.hand_encoder.train()
     total_loss, total_samples = aggregate(
         total_loss, total_samples, device, distributed
     )
@@ -1251,16 +1132,6 @@ def validate(pipeline, model, loader, device, args, seed, distributed, rank):
         f"{name}/val": aggregate(value, 0, device, distributed)[0] / total_samples
         for name, value in component_totals.items()
     }
-    model.validation_hand_checks = {}
-    if check_batches:
-        names = ["true", "hand_shuffled"] + (["placement_shuffled", "placement_off"] if model.hand_encoder.placement is not None else [])
-        samples = aggregate(check_totals.get("samples", 0.0), 0, device, distributed)[0]
-        if samples:
-            losses = {name: aggregate(check_totals.get(name, 0.0), 0, device, distributed)[0] / samples for name in names}
-            model.validation_hand_checks = {f"hand_check/{name}": value for name, value in losses.items()}
-            # Positive gap: the altered hand fits worse, so the model uses that part of the hand.
-            model.validation_hand_checks.update({f"hand_check/{name}_gap": losses[name] - losses["true"] for name in names[1:]})
-            model.validation_hand_checks["hand_check/samples"] = samples
     return total_loss / total_samples
 
 
@@ -1295,15 +1166,12 @@ def main():
         raise ValueError("--constant-touch requires oracle full surfaces and frozen raw VecSetX features")
     if args.oracle_point_frame and (args.no_touch or args.joint_pointmap):
         raise ValueError("Oracle point frame requires touch and no joint pointmap")
-    # With --hand-points, the point-encoder flags configure the hand encoder too (hand-only runs use --no-touch).
-    if args.no_touch and not args.hand_points and args.train_vecsetx:
+    if args.no_touch and args.train_vecsetx:
         raise ValueError("--train-vecsetx cannot be used with --no-touch")
-    if args.no_touch and not args.hand_points and args.vecsetx_learn:
+    if args.no_touch and args.vecsetx_learn:
         raise ValueError("--vecsetx-learn cannot be used with --no-touch")
-    if args.no_touch and not args.hand_points and args.joint_pointmap:
+    if args.no_touch and args.joint_pointmap:
         raise ValueError("--joint-pointmap cannot be used with --no-touch")
-    if args.hand_points and not args.joint_pointmap:
-        raise ValueError("--hand-points requires --joint-pointmap")
 
     train_pose = args.train_scope == "shape_pose_cross_attention"
     if args.init_pose_from_shape and not train_pose:
@@ -1343,7 +1211,6 @@ def main():
         oracle_point_frame=args.oracle_point_frame,
         joint_pointmap=args.joint_pointmap,
         include_pose_targets=train_pose,
-        include_hand=args.hand_points,
     )
     if len(train_loader) == 0:
         raise ValueError("Training loader has no batches")
@@ -1358,30 +1225,23 @@ def main():
         oracle_point_frame=args.oracle_point_frame,
         joint_pointmap=args.joint_pointmap,
         include_pose_targets=train_pose,
-        include_hand=args.hand_points,
     )
 
     pipeline = build_stage1_pipeline(
         args.pipeline_config, device, no_pointmap=args.no_pointmap, no_visual=args.no_visual,
         train_scope=args.train_scope,
     )
-    def make_point_encoder(**hand_options):
+    touch_encoder = None
+    if not args.no_touch:
         from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
-        return TouchEncoder(
+        touch_encoder = TouchEncoder(
             encoder_name=args.point_encoder,
             output_dim=pipeline.backbone.cond_channels,
             trainable=args.train_vecsetx,
             pretrained=not args.vecsetx_from_scratch,
             use_learn=args.vecsetx_learn,
-            **hand_options,
+            query_type=args.touch_query,
         ).to(device)
-
-    touch_encoder = make_point_encoder() if not args.no_touch else None
-    # The hand branch is a second, separate copy of the touch encoder (same arguments, its own weights).
-    hand_encoder = make_point_encoder(
-        query_type=args.hand_query,
-        placement=None if args.hand_placement == "none" else args.hand_placement,
-    ) if args.hand_points else None
 
     model = TouchTrainingModel(
         pipeline.ss_generator, touch_encoder, args.no_pointmap,
@@ -1390,13 +1250,12 @@ def main():
         shared_pointmap_normalization=args.shared_pointmap_normalization,
         joint_pointmap_points=(1024 if args.joint_pointmap and data_config.get('touch', {}).get('source') in ('touch_patches', 'grasp_contact') else None),
         pose_training_config=pipeline.pose_training_config,
-        hand_encoder=hand_encoder,
     )
-    optimizer, parameters = build_optimizer(touch_encoder, pipeline.backbone, args, hand_encoder)
+    optimizer, parameters = build_optimizer(touch_encoder, pipeline.backbone, args)
     if args.no_touch:
-        mode = "image_hand_joint" if args.hand_points else "image"
+        mode = "image"
     elif args.joint_pointmap:
-        mode = "image_touch_hand_joint" if args.hand_points else "image_touch_joint"
+        mode = "image_touch_joint"
     else:
         mode = "image_touch"
     start_epoch, step, best_loss, start_batch = 0, 0, float("inf"), 0
@@ -1432,9 +1291,6 @@ def main():
                 "touch_config": (
                     touch_encoder.get_config() if touch_encoder is not None else None
                 ),
-                "hand_config": (
-                    hand_encoder.get_config() if hand_encoder is not None else None
-                ),
                 "data": data_config,
                 "pose_training_config": raw_model.pose_training_config,
                 "initialization": raw_model.initialization,
@@ -1448,11 +1304,6 @@ def main():
                     touch_adapter_state_dict(raw_model),
                     args.output_dir / "initial_touch_adapter.pt",
                 )
-            if hand_encoder is not None and not args.resume:
-                torch.save(
-                    touch_adapter_state_dict(raw_model, "hand_encoder"),
-                    args.output_dir / "initial_hand_adapter.pt",
-                )
 
         print(f"mode: {mode}")
         print(f"training scope: {args.train_scope}")
@@ -1465,7 +1316,6 @@ def main():
         print(f"precision: {args.precision}")
         if touch_encoder is not None:
             print(f"point encoder: {args.point_encoder}; pretrained={touch_encoder.pretrained}; trainable={touch_encoder.encoder_trainable}")
-        print(f"hand points: {hand_encoder is not None}")
         print(f"visual dropout: {args.visual_dropout} per sample (training only)")
         if args.shared_pointmap_normalization:
             print("pointmap normalization: full-surface center and radius")
@@ -1502,9 +1352,6 @@ def main():
             "touch_config": (
                 touch_encoder.get_config() if touch_encoder is not None else None
             ),
-            "hand_config": (
-                hand_encoder.get_config() if hand_encoder is not None else None
-            ),
         })
         run = wandb.init(
             project="sam-3d-touch",
@@ -1532,7 +1379,7 @@ def main():
         if main_process:
             components = raw_model.validation_loss_components
             run.log({"global_step": current_step + step_offset, "loss/val": val_loss,
-                     **getattr(raw_model, "validation_loss_components", {}), **raw_model.validation_hand_checks})
+                     **getattr(raw_model, "validation_loss_components", {})})
             progress = (
                 f"step {current_step}/{args.max_steps}"
                 if args.max_steps
@@ -1545,9 +1392,6 @@ def main():
                 f"{' best' if improved else ''}",
                 flush=True,
             )
-            if raw_model.validation_hand_checks:
-                print("hand checks: " + " ".join(f"{name.split('/')[1]} {value:.6f}"
-                                                 for name, value in raw_model.validation_hand_checks.items()), flush=True)
             save_checkpoint(
                 args.output_dir / "last.pt", raw_model, optimizer,
                 checkpoint_epoch, current_step, best_loss, mode,
