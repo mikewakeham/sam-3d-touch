@@ -1,0 +1,244 @@
+"""Short screening run for one conditioning method, starting from the trained pointmap baseline."""
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+os.environ.setdefault("LIDRA_SKIP_INIT", "true")
+
+import numpy as np
+import torch
+import yaml
+from torch.nn.parallel import DistributedDataParallel
+
+import train
+from dataloader import load_data_config
+from experiments.hand_conditioning import diagnostics
+from experiments.hand_conditioning.conditioners import CONDITIONERS
+from experiments.hand_conditioning.data import build_loader, prepare
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--conditioner", choices=sorted(CONDITIONERS), required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--init", type=Path, required=True, help="Pointmap-only checkpoint to start from")
+    parser.add_argument("--data-config", type=Path, default="configs/objaverse_oa_mano_v1/data_contact_hand.yaml")
+    parser.add_argument("--pipeline-config", type=Path, default="checkpoints/hf/pipeline.yaml")
+    parser.add_argument("--resume", action="store_true", help="Continue from last.pt in the output folder")
+    parser.add_argument("--max-steps", type=int, default=5000)
+    parser.add_argument("--val-every", type=int, default=500)
+    parser.add_argument("--val-views-per-object", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=4, help="Per GPU")
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--val-workers", type=int, default=2)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--cross-attention-learning-rate", type=float, default=1e-4)
+    parser.add_argument("--gradient-clip", type=float, default=1.0)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--local-rank", "--local_rank", type=int, default=int(os.environ.get("LOCAL_RANK", -1)))
+    args = parser.parse_args()
+    # Same trained weights as the mano_v1 runs: the shape cross-attention and its norm in every block.
+    args.train_scope, args.cross_attention_scope = "shape_cross_attention", "full"
+    return args
+
+
+class Model(torch.nn.Module):
+    """Named like train.TouchTrainingModel (`generator.`) so the pointmap checkpoint's weight names match."""
+
+    def __init__(self, generator, conditioner):
+        super().__init__()
+        self.generator = generator
+        self.conditioner = conditioner
+
+    def forward(self, targets, condition_args, condition_kwargs, conditioner_input):
+        tokens = self.conditioner(conditioner_input)
+        kwargs = dict(condition_kwargs)
+        if tokens is not None:
+            kwargs["touch_tokens"] = tokens
+        return self.generator.loss(targets, *condition_args, **kwargs)[0]
+
+
+def load_init(model, path):
+    """Copy the pointmap checkpoint's trained weights. Anything it does not cover must belong to the conditioner."""
+    state = torch.load(path, map_location="cpu", weights_only=False)["model"]
+    parameters = {name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad}
+    unknown = [name for name in state if name not in parameters]
+    if unknown:
+        raise ValueError(f"{len(unknown)} checkpoint weights are not trained in this run, e.g. {unknown[:3]}. "
+                         "--init must be a pointmap-only run with the same training scope.")
+    wrong_shape = [name for name in state if state[name].shape != parameters[name].shape]
+    if wrong_shape:
+        raise ValueError(f"Checkpoint weight shapes differ, e.g. {wrong_shape[:3]}")
+    fresh = [name for name in parameters if name not in state]
+    outside = [name for name in fresh if not name.startswith("conditioner.")]
+    if outside:
+        raise ValueError(f"{len(outside)} trained weights outside the conditioner are missing from the checkpoint, "
+                         f"e.g. {outside[:3]}")
+    with torch.no_grad():
+        for name, value in state.items():
+            parameters[name].copy_(value.to(parameters[name]))
+    return len(state), len(fresh)
+
+
+def main():
+    args = parse_args()
+    last_path = args.output_dir / "last.pt"
+    if args.resume and not last_path.is_file():
+        raise FileNotFoundError(last_path)
+    if not args.resume and (args.output_dir / "config.yaml").exists():
+        raise FileExistsError(f"Run already exists: {args.output_dir} (use --resume to continue it)")
+
+    distributed, rank, world_size, device = train.setup_distributed(args)
+    main_process = rank == 0
+    torch.set_float32_matmul_precision("high")
+    from loguru import logger
+    if not main_process:
+        logger.remove()
+
+    data_config = load_data_config(args.data_config)
+    seed = int(data_config.get("seed", 0))
+    random.seed(seed + rank)
+    np.random.seed(seed + rank)
+    torch.manual_seed(seed + rank)
+
+    pipeline = train.build_stage1_pipeline(args.pipeline_config, device)
+    conditioner = CONDITIONERS[args.conditioner](pipeline.backbone.cond_channels).to(device)
+    model = Model(pipeline.ss_generator, conditioner)
+
+    train_loader = build_loader(data_config, type(conditioner), args.batch_size, args.workers,
+                                shuffle=True, distributed=distributed)
+    val_config = copy.deepcopy(data_config)
+    val_config["dataset"]["split"] = "val"
+    val_config["dataset"]["max_views_per_object"] = args.val_views_per_object
+    val_loader = build_loader(val_config, type(conditioner), args.batch_size, args.val_workers,
+                              shuffle=False, distributed=distributed)
+
+    # Cross-attention group from the trainer (it also sets which backbone weights train), then the conditioner's own.
+    optimizer, parameters = train.build_optimizer(None, pipeline.backbone, args)
+    conditioner_parameters = [parameter for parameter in conditioner.parameters() if parameter.requires_grad]
+    if conditioner_parameters:
+        optimizer.add_param_group({"params": conditioner_parameters, "lr": args.learning_rate, "name": "conditioner"})
+        parameters = parameters + conditioner_parameters
+
+    loaded, fresh = load_init(model, args.init)
+    reference = diagnostics.snapshot_cross_attention(model) if main_process else None
+    step, wandb_id = 0, None
+    if args.resume:
+        checkpoint = torch.load(last_path, map_location="cpu", weights_only=False)
+        train.load_trainable_state_dict(model, checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        step, wandb_id = checkpoint["step"], checkpoint["wandb_id"]
+
+    raw_model = model
+    if distributed:
+        model = DistributedDataParallel(model, device_ids=[device.index], broadcast_buffers=False)
+
+    run = None
+    if main_process:
+        import wandb
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        config = {
+            "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+            "world_size": world_size,
+            "global_batch_size": args.batch_size * world_size,
+            "data": data_config,
+        }
+        if not args.resume:
+            with open(args.output_dir / "config.yaml", "w") as file:
+                yaml.safe_dump(config, file, sort_keys=False)
+        run = wandb.init(project="sam-3d-touch", name=args.output_dir.name, dir=str(args.output_dir), config=config,
+                         id=wandb_id, resume="must" if wandb_id else None)
+        run.define_metric("global_step")
+        run.define_metric("*", step_metric="global_step")
+        print(f"conditioner: {args.conditioner}")
+        print(f"initialized from {args.init}: {loaded} weights from the checkpoint, {fresh} fresh (conditioner)")
+        print(f"train views: {len(train_loader.dataset)}; val views: {len(val_loader.dataset)}; "
+              f"global batch size: {args.batch_size * world_size}")
+        if args.resume:
+            print(f"resumed at step {step}")
+
+    def log(metrics):
+        metrics = {"global_step": step, **metrics}
+        with open(args.output_dir / "metrics.jsonl", "a") as file:
+            file.write(json.dumps(metrics) + "\n")
+        run.log(metrics)
+
+    def validate():
+        start = time.perf_counter()
+        rows, attention = diagnostics.validate(
+            raw_model, pipeline, val_loader, device, args.precision, distributed)
+        if not main_process:
+            return
+        with open(args.output_dir / "val_per_view.jsonl", "a") as file:
+            for row in rows:
+                file.write(json.dumps({"step": step, **row}) + "\n")
+        metrics = diagnostics.summarize(rows, attention)
+        metrics.update(diagnostics.cross_attention_drift(raw_model, reference))
+        metrics["val/seconds"] = time.perf_counter() - start
+        log(metrics)
+        gap = f" shuffle_gap {metrics['val/shuffle_gap']:.6f}" if "val/shuffle_gap" in metrics else ""
+        print(f"step {step}/{args.max_steps} val_loss {metrics['val/loss']:.6f}{gap} "
+              f"({metrics['val/seconds']:.0f} s)", flush=True)
+
+    def save():
+        if main_process:
+            torch.save({
+                "model": train.trainable_state_dict(raw_model),
+                "optimizer": optimizer.state_dict(),
+                "step": step,
+                "wandb_id": run.id,
+            }, last_path)
+
+    if step == 0:
+        validate()
+
+    conditioner.train()
+    epoch, start_batch = divmod(step, len(train_loader))
+    log_start = time.perf_counter()
+    while step < args.max_steps:
+        if distributed:
+            train_loader.batch_sampler.sampler.set_epoch(epoch)
+        train_loader.batch_sampler.start_batch = start_batch
+        for batch in train_loader:
+            prepared = prepare(pipeline, batch, conditioner, device, args.precision)
+            optimizer.zero_grad(set_to_none=True)
+            with train.amp(device, args.precision):
+                loss = model(prepared["targets"], prepared["condition_args"], prepared["condition_kwargs"],
+                             prepared["conditioner_input"])
+            loss.backward()
+            step += 1
+            should_log = main_process and (step == 1 or step % args.log_every == 0)
+            gradients = diagnostics.gradient_norms(raw_model) if should_log else {}
+            if args.gradient_clip > 0:
+                torch.nn.utils.clip_grad_norm_(parameters, args.gradient_clip)
+            optimizer.step()
+
+            if should_log:
+                seconds = time.perf_counter() - log_start
+                log_start = time.perf_counter()
+                samples = args.batch_size * world_size * (1 if step == 1 else args.log_every)
+                log({"loss/train": loss.item(), "performance/samples_per_second": samples / seconds, **gradients})
+                print(f"step {step}/{args.max_steps} loss {loss.item():.6f} "
+                      f"throughput {samples / seconds:.2f} samples/s", flush=True)
+            if step % args.val_every == 0 or step == args.max_steps:
+                validate()
+                save()
+                log_start = time.perf_counter()
+            if step >= args.max_steps:
+                break
+        epoch, start_batch = epoch + 1, 0
+
+    if main_process:
+        run.finish()
+
+
+if __name__ == "__main__":
+    main()
