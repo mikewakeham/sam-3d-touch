@@ -34,7 +34,7 @@ def cross_attention_drift(model, reference):
 def gradient_norms(model):
     return {
         "gradients/conditioner": train.gradient_norm(model.conditioner.parameters()),
-        "gradients/cross_attention": train.gradient_norm(
+        "gradients/shape_cross_attention": train.gradient_norm(
             [parameter for layer in cross_attention_parameters(model) for parameter in layer]),
     }
 
@@ -149,8 +149,8 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
                     # 0 = this view's tokens are the same as another object's (collapsed conditioner).
                     "token_difference": (tokens.float() - shuffled.float()).flatten(1).norm(dim=1)
                                         / tokens.float().flatten(1).norm(dim=1),
-                    "token_norm": tokens.float().norm(dim=-1).mean(1),
-                    "visual_token_norm": visual.float().norm(dim=-1).mean(1),
+                    "token_rms": tokens.float().square().mean(dim=(1, 2)).sqrt(),
+                    "visual_token_rms": visual.float().square().mean(dim=(1, 2)).sqrt(),
                 }
                 for index, row in enumerate(batch_rows):
                     if donors[index] >= 0:
@@ -182,8 +182,9 @@ def summarize(rows, attention):
             "val/shuffle_win_rate": mean(float(row["loss"] < row["loss_shuffled"]) for row in paired),
             "val/prediction_change": mean(row["prediction_change"] for row in paired),
             "tokens/difference_between_objects": mean(row["token_difference"] for row in paired),
-            "tokens/norm": mean(row["token_norm"] for row in paired),
-            "tokens/visual_norm": mean(row["visual_token_norm"] for row in paired),
+            # Same names as train.py's token logging, so these share its charts.
+            "tokens/surface_conditioning_rms": mean(row["token_rms"] for row in paired),
+            "tokens/visual_rms": mean(row["visual_token_rms"] for row in paired),
         })
     if attention:
         layers = sorted(key for key in attention[0] if key != "uniform")

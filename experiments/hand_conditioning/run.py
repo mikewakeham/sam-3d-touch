@@ -172,7 +172,8 @@ def main():
         metrics = {"global_step": step + step_offset, "step": step, **metrics}
         with open(args.output_dir / "metrics.jsonl", "a") as file:
             file.write(json.dumps(metrics) + "\n")
-        run.log(metrics)
+        # Per-layer values stay in metrics.jsonl only; wandb gets their means.
+        run.log({key: value for key, value in metrics.items() if "/layer_" not in key})
 
     def validate():
         start = time.perf_counter()

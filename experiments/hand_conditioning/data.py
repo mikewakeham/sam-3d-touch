@@ -1,9 +1,33 @@
 """Dataloaders for the screen: the existing TouchDataset plus whatever the conditioner loads per view."""
+import json
+
+import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler, SequentialSampler
 
 import train
 from dataloader import DistributedEvalSampler, ResumableBatchSampler, TouchDataset, collate_touch_batch
+
+
+# Dexonomy's MANO hand: the saved bodies that are the 16 MANO joints (wrist, then 3 each for index, middle, pinky,
+# ring, thumb), and the MANO vertex at each fingertip in the same finger order.
+MANO_JOINT_BODIES = [2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22]
+MANO_FINGERTIPS = [320, 443, 671, 554, 744]
+
+
+def load_mano(record, root):
+    """The view's 21 hand joints (16 MANO joints, then 5 fingertips) in the SAM camera frame."""
+    with open(root / record["grasp_views_path"]) as file:
+        view = json.load(file)["views"][record["grasp_view_index"]]
+    if int(view["view"]) != int(record["view_id"]):
+        raise ValueError(f"Grasp view does not match the sample: {record['sample_id']}")
+    joints = np.concatenate((np.asarray(view["body_xpos"], dtype=np.float64)[MANO_JOINT_BODIES],
+                             np.asarray(view["hand_vertices"], dtype=np.float64)[MANO_FINGERTIPS]))
+    joints = float(view["hand_a"]) * joints + np.asarray(view["hand_b"], dtype=np.float64)  # hand -> object frame
+    with np.load(root / record["camera_path"], allow_pickle=False) as camera:
+        transform = np.diag([-1., -1., 1., 1.]) @ camera["T_camera_from_object"]
+    joints = joints @ transform[:3, :3].T + transform[:3, 3]
+    return {"hand_joints": torch.from_numpy(joints.astype(np.float32))}
 
 
 class ConditionerDataset(Dataset):
