@@ -50,5 +50,4 @@ scontrol update JobId="$SLURM_JOB_ID" JobName="$name"
   --batch-size 4 \
   --workers 8 \
   --val-workers 2 \
-  --max-steps 10000 \
-  --val-every 1000 "${train_args[@]}"
+  "${train_args[@]}"

@@ -32,8 +32,9 @@ def parse_args():
     parser.add_argument("--data-config", type=Path, default="configs/objaverse_oa_mano_v1/data_contact_hand.yaml")
     parser.add_argument("--pipeline-config", type=Path, default="checkpoints/hf/pipeline.yaml")
     parser.add_argument("--resume", action="store_true", help="Continue from last.pt in the output folder")
-    parser.add_argument("--max-steps", type=int, default=5000)
-    parser.add_argument("--val-every", type=int, default=500)
+    parser.add_argument("--max-steps", type=int, default=15000)
+    parser.add_argument("--val-every", type=int, default=1000)
+    parser.add_argument("--val-at-start", action="store_true", help="Also validate before the first optimizer step")
     parser.add_argument("--val-views-per-object", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=4, help="Per GPU")
     parser.add_argument("--workers", type=int, default=8)
@@ -223,7 +224,7 @@ def main():
                 "wandb_id": run.id,
             }, last_path)
 
-    if step == 0:
+    if args.val_at_start and step == 0:
         validate()
 
     conditioner.train()

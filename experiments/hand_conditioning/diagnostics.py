@@ -1,12 +1,21 @@
 """Validation and diagnostics for the screen: per-view losses on fixed noise, shuffle check, token/attention/weight stats."""
+from collections import defaultdict
 from contextlib import contextmanager
+from statistics import mean
 import hashlib
 
 import torch
 import torch.distributed as dist
 
 import train
+from experiments.hand_conditioning.conditioners import Joints
 from experiments.hand_conditioning.data import prepare
+
+
+# Order in data.load_mano: wrist, three joints per finger, then the five fingertips.
+FINGERS = ("index", "middle", "pinky", "ring", "thumb")
+JOINT_NAMES = (["wrist"] + [f"{finger}_{i}" for finger in FINGERS for i in range(1, 4)]
+               + [f"{finger}_tip" for finger in FINGERS])
 
 
 def cross_attention_parameters(model):
@@ -76,6 +85,30 @@ def pick_donors(objects, pool_objects):
     return donors
 
 
+def attention_stats(q, k, v, count, joints):
+    """One sample, [1, sequence, heads, channels]. Ratios use head outputs before to_out."""
+    # Chunk queries so the full [heads, shape tokens, context tokens] matrix is never retained.
+    with torch.autocast(q.device.type, enabled=False):
+        q, k, v = (x[0].transpose(0, 1).float() for x in (q, k, v))
+        head_mass = q.new_zeros(q.size(0))
+        token_mass = q.new_zeros(count)
+        ratio = q.new_zeros(())
+        for chunk in q.split(128, dim=1):
+            logits = torch.bmm(chunk, k.transpose(1, 2))
+            weights = logits.mul_(q.size(-1) ** -0.5).softmax(-1)
+            extra = weights[..., -count:]
+            head_mass += extra.sum((1, 2))
+            if joints:
+                token_mass += extra.sum((0, 1))
+            part = torch.bmm(extra, v[:, -count:]).norm(dim=-1)
+            total = torch.bmm(weights, v).norm(dim=-1)
+            ratio += (part / total.clamp_min(1e-12)).sum()
+        n = q.size(0) * q.size(1)
+        return {"heads": (head_mass / q.size(1)).tolist(),
+                "joints": (token_mass / n).tolist() if joints else None,
+                "ratio": (ratio / n).item()}
+
+
 @contextmanager
 def attention_share(model, new_tokens, enabled):
     """Share of each block's shape cross-attention that lands on the last `new_tokens` tokens (first sample only).
@@ -88,11 +121,10 @@ def attention_share(model, new_tokens, enabled):
             x, context = inputs
             x, context = x[:1], context[:1]
             q = module.to_q(x).reshape(1, x.shape[1], module.num_heads, -1)
-            k = module.to_kv(context).reshape(1, context.shape[1], 2, module.num_heads, -1)[:, :, 0]
+            k, v = module.to_kv(context).reshape(1, context.shape[1], 2, module.num_heads, -1).unbind(2)
             if module.qk_rms_norm:
                 q, k = module.q_rms_norm(q), module.k_rms_norm(k)
-            weights = torch.einsum("blhc,bmhc->bhlm", q.float(), k.float()) / q.shape[-1] ** 0.5
-            shares[index] = weights.softmax(-1)[..., -new_tokens:].sum(-1).mean().item()
+            shares[index] = attention_stats(q, k, v, new_tokens, isinstance(model.conditioner, Joints))
         return hook
 
     if enabled:
@@ -115,8 +147,7 @@ def check_visual_disabled(prepared):
 def validate(model, pipeline, loader, device, precision, distributed, attention_batches=2, no_visual=False):
     """Returns (rows, attention): one row per view, and per-block attention shares from the first few batches.
 
-    Each view is noised to a fixed timestep with fixed noise and predicted twice: with its own extra tokens and with
-    the tokens of a view of another object (the shuffle check)."""
+    Use identical noise and timestep for matched, shuffled and (for joints) zeroed conditioning."""
     generator, conditioner = model.generator, model.conditioner
     was_training = conditioner.training
     conditioner.eval()
@@ -148,6 +179,11 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
                           for sample_id, time, value in zip(sample_ids, t, loss)]
 
             if tokens is not None:
+                if isinstance(conditioner, Joints):
+                    # Preserve context length and keep RGB + pointmap unchanged.
+                    zero_pred = predict(model, x_t, t, prepared, torch.zeros_like(tokens))
+                    for row, value in zip(batch_rows, per_view(zero_pred, target).tolist()):
+                        row["loss_zero_hand"] = value
                 pool = tokens if previous_tokens is None else torch.cat((tokens, previous_tokens))
                 donors = pick_donors(objects, objects + previous_objects)
                 shuffled = pool[[max(donor, 0) for donor in donors]]
@@ -179,10 +215,6 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
 
 def summarize(rows, attention):
     """Means over the validation views; shuffle numbers only over views that had a donor."""
-    def mean(values):
-        values = list(values)
-        return sum(values) / len(values)
-
     metrics = {"loss/val": mean(row["loss"] for row in rows), "val/views": len(rows)}
     for i in range(5):
         group = [row for row in rows if min(int(row["t"] * 5), 4) == i]
@@ -193,6 +225,9 @@ def summarize(rows, attention):
             gaps = [row["loss_shuffled"] - row["loss"] for row in group if "loss_shuffled" in row]
             if gaps:
                 metrics[f"{prefix}/shuffle_gap"] = mean(gaps)
+    zero_gaps = [row["loss_zero_hand"] - row["loss"] for row in rows if "loss_zero_hand" in row]
+    if zero_gaps:
+        metrics["val/zero_hand_gap"] = mean(zero_gaps)
     paired = [row for row in rows if "loss_shuffled" in row]
     if paired:
         metrics.update({
@@ -205,11 +240,29 @@ def summarize(rows, attention):
             "tokens/surface_conditioning_rms": mean(row["token_rms"] for row in paired),
             "tokens/visual_rms": mean(row["visual_token_rms"] for row in paired),
         })
+        # Cluster-robust SE of the view-weighted mean. Views of one object are correlated.
+        residuals = defaultdict(float)
+        for row in paired:
+            obj = row["sample_id"].rsplit("_", 1)[0]
+            residuals[obj] += row["loss_shuffled"] - row["loss"] - metrics["val/shuffle_gap"]
+        n = len(residuals)
+        if n > 1:
+            metrics["val/shuffle_gap_se"] = (n / (n - 1) * sum(x*x for x in residuals.values())) ** 0.5 / len(paired)
     if attention:
         layers = sorted(key for key in attention[0] if key != "uniform")
-        for layer in layers:
-            metrics[f"attention/layer_{layer:02d}"] = mean(item[layer] for item in attention)
-        metrics["attention/mean"] = mean(metrics[f"attention/layer_{layer:02d}"] for layer in layers)
-        # What the share would be if every token got equal attention.
+        # Average each layer/head across sampled views before selecting the strongest head.
+        heads = {layer: [mean(values) for values in zip(*(a[layer]["heads"] for a in attention))]
+                 for layer in layers}
+        for layer, values in heads.items():
+            metrics[f"attention/layer_{layer:02d}"] = mean(values)
+        metrics["attention/per_head"] = heads
+        metrics["attention/max_head"] = max(max(values) for values in heads.values())
+        metrics["attention/mean"] = mean(mean(values) for values in heads.values())
         metrics["attention/uniform"] = attention[0]["uniform"]
+        metrics["attention/relative_to_uniform"] = metrics["attention/mean"] / metrics["attention/uniform"]
+        samples = [a[layer] for a in attention for layer in layers]
+        metrics["attention/value_ratio"] = mean(sample["ratio"] for sample in samples)
+        if samples[0]["joints"] is not None:
+            masses = [mean(values) for values in zip(*(sample["joints"] for sample in samples))]
+            metrics["attention/per_joint"] = dict(zip(JOINT_NAMES, masses, strict=True))
     return metrics
