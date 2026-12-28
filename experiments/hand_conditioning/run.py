@@ -194,7 +194,7 @@ def main():
             "tokens/surface_conditioning_rms", "tokens/visual_rms",
         ) if key in metrics}
         if "val/shuffle_gap" in metrics:
-            dashboard["loss/shuffle_gap"] = metrics["val/shuffle_gap"]
+            dashboard["conditioning/shuffle_gap"] = metrics["val/shuffle_gap"]
         run.log(dashboard)
 
     def validate():
