@@ -187,8 +187,15 @@ def main():
         metrics = {"global_step": step + step_offset, "step": step, **metrics}
         with open(args.output_dir / "metrics.jsonl", "a") as file:
             file.write(json.dumps(metrics) + "\n")
-        # Per-layer values stay in metrics.jsonl only; wandb gets their means.
-        run.log({key: value for key, value in metrics.items() if "/layer_" not in key})
+        # Keep the full diagnostic record local and publish only the dashboard metrics.
+        dashboard = {key: metrics[key] for key in (
+            "global_step", "loss/train", "loss/val", "performance/samples_per_second",
+            "gradients/conditioner", "gradients/shape_cross_attention", "attention/mean",
+            "tokens/surface_conditioning_rms", "tokens/visual_rms",
+        ) if key in metrics}
+        if "val/shuffle_gap" in metrics:
+            dashboard["loss/shuffle_gap"] = metrics["val/shuffle_gap"]
+        run.log(dashboard)
 
     def validate():
         start = time.perf_counter()
