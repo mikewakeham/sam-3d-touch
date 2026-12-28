@@ -68,7 +68,8 @@ class Model(torch.nn.Module):
 
 def load_init(model, path):
     """Copy the pointmap checkpoint's trained weights. Anything it does not cover must belong to the conditioner."""
-    state = torch.load(path, map_location="cpu", weights_only=False)["model"]
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    state = checkpoint["model"]
     parameters = {name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad}
     unknown = [name for name in state if name not in parameters]
     if unknown:
@@ -85,7 +86,7 @@ def load_init(model, path):
     with torch.no_grad():
         for name, value in state.items():
             parameters[name].copy_(value.to(parameters[name]))
-    return len(state), len(fresh)
+    return len(state), len(fresh), checkpoint["step"]
 
 
 def main():
@@ -128,7 +129,7 @@ def main():
         optimizer.add_param_group({"params": conditioner_parameters, "lr": args.learning_rate, "name": "conditioner"})
         parameters = parameters + conditioner_parameters
 
-    loaded, fresh = load_init(model, args.init)
+    loaded, fresh, step_offset = load_init(model, args.init)
     reference = diagnostics.snapshot_cross_attention(model) if main_process else None
     step, wandb_id = 0, None
     if args.resume:
@@ -159,14 +160,16 @@ def main():
         run.define_metric("global_step")
         run.define_metric("*", step_metric="global_step")
         print(f"conditioner: {args.conditioner}")
-        print(f"initialized from {args.init}: {loaded} weights from the checkpoint, {fresh} fresh (conditioner)")
+        print(f"initialized from {args.init} (step {step_offset}): {loaded} weights from the checkpoint, "
+              f"{fresh} fresh (conditioner)")
         print(f"train views: {len(train_loader.dataset)}; val views: {len(val_loader.dataset)}; "
               f"global batch size: {args.batch_size * world_size}")
         if args.resume:
             print(f"resumed at step {step}")
 
     def log(metrics):
-        metrics = {"global_step": step, **metrics}
+        # global_step continues from the init checkpoint so charts line up with it; step counts this run only.
+        metrics = {"global_step": step + step_offset, "step": step, **metrics}
         with open(args.output_dir / "metrics.jsonl", "a") as file:
             file.write(json.dumps(metrics) + "\n")
         run.log(metrics)
