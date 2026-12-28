@@ -8,8 +8,8 @@
 #SBATCH --mem=256G
 #SBATCH --gres=gpu:4
 #SBATCH --time=04:00:00
-#SBATCH --output=/n/holylabs/qianqian_lab/Lab/mwakeham/visuotactile-objects/sam-3d-touch/experiments/hand_conditioning/logs/%x-%j.out
-#SBATCH --error=/n/holylabs/qianqian_lab/Lab/mwakeham/visuotactile-objects/sam-3d-touch/experiments/hand_conditioning/logs/%x-%j.err
+#SBATCH --output=/dev/null
+#SBATCH --error=/dev/null
 
 set -e
 cd /n/holylabs/qianqian_lab/Lab/mwakeham/visuotactile-objects/sam-3d-touch
@@ -21,6 +21,10 @@ export WANDB_RUN_GROUP=hand_conditioning
 # sbatch experiments/hand_conditioning/jobs/run.sbatch contact
 conditioner=${1:?Specify a conditioner: none or contact}
 shift
+# Logs and the queue name carry the conditioner: logs/mano_v1_hc_<conditioner>-<job id>.out
+logs=experiments/hand_conditioning/logs/mano_v1_hc_$conditioner-$SLURM_JOB_ID
+exec > "$logs.out" 2> "$logs.err"
+scontrol update JobId="$SLURM_JOB_ID" JobName="mano_v1_hc_$conditioner"
 
 /n/holylabs/qianqian_lab/Lab/mwakeham/.conda/envs/sam3d-objects/bin/torchrun --standalone --nproc_per_node=4 experiments/hand_conditioning/run.py \
   --conditioner "$conditioner" \
