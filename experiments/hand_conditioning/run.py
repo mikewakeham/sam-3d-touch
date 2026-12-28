@@ -40,6 +40,8 @@ def parse_args():
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--cross-attention-learning-rate", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
+    parser.add_argument("--token-scale", type=float, default=1.0,
+                        help="Fixed multiplier on the conditioner's tokens (4.7 starts contact tokens at the visual tokens' size)")
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument("--device", default="cuda")
@@ -53,13 +55,18 @@ def parse_args():
 class Model(torch.nn.Module):
     """Named like train.TouchTrainingModel (`generator.`) so the pointmap checkpoint's weight names match."""
 
-    def __init__(self, generator, conditioner):
+    def __init__(self, generator, conditioner, token_scale=1.0):
         super().__init__()
         self.generator = generator
         self.conditioner = conditioner
+        self.token_scale = token_scale
+
+    def tokens(self, conditioner_input):
+        tokens = self.conditioner(conditioner_input)
+        return tokens if tokens is None else self.token_scale * tokens
 
     def forward(self, targets, condition_args, condition_kwargs, conditioner_input):
-        tokens = self.conditioner(conditioner_input)
+        tokens = self.tokens(conditioner_input)
         kwargs = dict(condition_kwargs)
         if tokens is not None:
             kwargs["touch_tokens"] = tokens
@@ -112,7 +119,7 @@ def main():
 
     pipeline = train.build_stage1_pipeline(args.pipeline_config, device)
     conditioner = CONDITIONERS[args.conditioner](pipeline.backbone.cond_channels).to(device)
-    model = Model(pipeline.ss_generator, conditioner)
+    model = Model(pipeline.ss_generator, conditioner, args.token_scale)
 
     train_loader = build_loader(data_config, type(conditioner), args.batch_size, args.workers,
                                 shuffle=True, distributed=distributed)

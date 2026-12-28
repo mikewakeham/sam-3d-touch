@@ -127,7 +127,7 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
         visual = prepared["condition_args"][0]
 
         with train.amp(device, precision):
-            tokens = conditioner(prepared["conditioner_input"])
+            tokens = model.tokens(prepared["conditioner_input"])
             count = 0 if tokens is None else tokens.shape[1]
             with attention_share(model, count, batch_index < attention_batches and count > 0) as shares:
                 prediction = predict(model, x_t, t, prepared, tokens)
