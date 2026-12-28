@@ -36,4 +36,4 @@ scontrol update JobId="$SLURM_JOB_ID" JobName="mano_v1_hc_$conditioner"
   --workers 8 \
   --val-workers 2 \
   --max-steps 10000 \
-  --val-every 500 "$@"
+  --val-every 1000 "$@"

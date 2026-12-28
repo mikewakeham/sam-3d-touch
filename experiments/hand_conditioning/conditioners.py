@@ -32,16 +32,17 @@ class Contact(Conditioner):
     """The existing contact encoder on the saved joint cloud (1024 pointmap + 7168 contact points)."""
     data_options = {"include_touch": True, "joint_pointmap": True}
 
-    def __init__(self, output_dim):
+    def __init__(self, output_dim, token_scale=1.0):
         super().__init__()
         from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
         self.encoder = TouchEncoder(encoder_name="vecsetx", output_dim=output_dim)
+        self.token_scale = token_scale
 
     def prepare(self, batch, prepared):
         return prepared["touch_xyz"], prepared["touch_mask"]
 
     def forward(self, x):
-        return self.encoder(*x)
+        return self.token_scale * self.encoder(*x)
 
 
 class Joints(Conditioner):
@@ -108,6 +109,8 @@ def visible_box(inputs):
 CONDITIONERS = {
     "none": lambda output_dim: NoConditioner(),
     "contact": Contact,
+    # Tokens start at the image/pointmap tokens' size (RMS 0.11 -> 0.515) instead of growing there over training.
+    "contact_scaled": lambda output_dim: Contact(output_dim, token_scale=4.7),
     "joints_pointmap": lambda output_dim: Joints(output_dim, "pointmap"),
     "joints_vecsetx": lambda output_dim: Joints(output_dim, "vecsetx"),
 }
