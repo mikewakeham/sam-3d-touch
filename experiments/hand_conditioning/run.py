@@ -122,6 +122,8 @@ def main():
     pipeline = train.build_stage1_pipeline(args.pipeline_config, device, no_visual=args.no_visual)
     factory = ContactOnly if args.no_visual and args.conditioner == "contact" else CONDITIONERS[args.conditioner]
     conditioner = factory(pipeline.backbone.cond_channels).to(device)
+    if args.no_visual and conditioner.needs_pointmap_tokens:
+        raise ValueError(f"{args.conditioner} requires visual pointmap tokens, remove --no-visual")
     model = Model(pipeline.ss_generator, conditioner, args.token_scale)
 
     train_loader = build_loader(data_config, type(conditioner), args.batch_size, args.workers,
@@ -172,6 +174,7 @@ def main():
         run.define_metric("global_step")
         run.define_metric("*", step_metric="global_step")
         print(f"conditioner: {args.conditioner}")
+        print(f"trainable conditioner parameters: {sum(p.numel() for p in conditioner_parameters):,}")
         if args.init is None:
             print("initialized from pretrained SAM 3D")
         else:
@@ -237,6 +240,8 @@ def main():
         train_loader.batch_sampler.start_batch = start_batch
         for batch_index, batch in enumerate(train_loader, start=start_batch):
             prepared = prepare(pipeline, batch, conditioner, device, args.precision)
+            if main_process and step == 0 and conditioner.needs_pointmap_tokens:
+                print(f"pointmap context: {tuple(prepared['pointmap_tokens'].shape)}")
             if args.no_visual and batch_index == start_batch:
                 diagnostics.check_visual_disabled(prepared)
             optimizer.zero_grad(set_to_none=True)

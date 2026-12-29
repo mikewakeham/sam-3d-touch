@@ -18,6 +18,9 @@ export PYTHONUNBUFFERED=1
 export WANDB_RUN_GROUP=hand_conditioning
 
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_self
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_cross
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_both
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_vecsetx
 # Start from pretrained SAM 3D unless --init-pointmap is requested.
 conditioner=${1:?Specify a conditioner}

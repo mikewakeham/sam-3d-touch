@@ -1,5 +1,6 @@
 """Dataloaders for the screen: the existing TouchDataset plus whatever the conditioner loads per view."""
 import json
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -47,20 +48,52 @@ class ConditionerDataset(Dataset):
         return sample
 
 
+@contextmanager
+def check_pointmap_layout(pipeline, conditioner):
+    """Verify the two final streams once, before slicing the frozen fused tensor."""
+    if not conditioner.needs_pointmap_tokens or hasattr(conditioner, "visual_layout"):
+        yield
+        return
+    fuser = pipeline.ss_condition_embedder
+    if fuser is None or fuser.compression_projection_multiplier > 0:
+        raise ValueError("Pointmap attention requires separately concatenated visual tokens")
+    encoder, streams = fuser.embedder_list[-1]
+    if [tuple(pair) for pair in streams] != [("pointmap", "cropped"), ("rgb_pointmap", "full")]:
+        raise ValueError(f"Expected cropped and full pointmaps last, found {streams}")
+    if (encoder.input_size, encoder.patch_size) != (256, 8):
+        raise ValueError("Expected 256px pointmaps with 8px patches")
+    lengths = []
+    hook = encoder.register_forward_hook(lambda module, args, out: lengths.append(out.shape[1]))
+    try:
+        yield
+    finally:
+        hook.remove()
+    if lengths != [1024, 1024]:
+        raise ValueError(f"Unexpected pointmap token lengths: {lengths}")
+    conditioner.visual_layout = (sum(lengths), pipeline.backbone.cond_channels)
+
+
 def prepare(pipeline, batch, conditioner, device, precision):
     """train.prepare_batch (image/pointmap tokens, targets, contact points) plus the conditioner's own input."""
     options = conditioner.data_options
     # ContactOnly reads raw points from the batch. Skip train.py's pointmap normalization.
     use_touch = options.get("include_touch", False) and not conditioner.raw_contact
-    targets, condition_args, condition_kwargs, touch_xyz, touch_mask, inputs = train.prepare_batch(
-        pipeline, batch, device, precision, use_touch,
-        joint_pointmap=options.get("joint_pointmap", False), return_inputs=True,
-    )
+    with check_pointmap_layout(pipeline, conditioner):
+        targets, condition_args, condition_kwargs, touch_xyz, touch_mask, inputs = train.prepare_batch(
+            pipeline, batch, device, precision, use_touch,
+            joint_pointmap=options.get("joint_pointmap", False), return_inputs=True,
+        )
     prepared = {
         "targets": targets, "condition_args": condition_args, "condition_kwargs": condition_kwargs,
         "touch_xyz": touch_xyz, "touch_mask": touch_mask,
         "inputs": inputs,  # preprocessed image/pointmap, with pointmap_scale and pointmap_shift
     }
+    if conditioner.needs_pointmap_tokens:
+        visual, = condition_args
+        count, width = conditioner.visual_layout
+        if visual.ndim != 3 or visual.shape[1] <= count or visual.shape[2] != width:
+            raise ValueError(f"Unexpected visual context shape: {visual.shape}")
+        prepared["pointmap_tokens"] = visual[:, -count:, :]
     with torch.no_grad():
         prepared["conditioner_input"] = conditioner.prepare(batch, prepared)
     return prepared

@@ -13,6 +13,7 @@ class Conditioner(nn.Module):
     """
     data_options = {"include_touch": False}
     raw_contact = False
+    needs_pointmap_tokens = False
 
     @staticmethod
     def load(record, root):
@@ -102,6 +103,53 @@ class Joints(Conditioner):
         return self.mlp(features) + self.joint_embedding
 
 
+class HandAttentionBlock(nn.Module):
+    """Pre-norm attention updates to the joints, followed by one feed-forward update."""
+
+    def __init__(self, dim, use_self, use_cross):
+        super().__init__()
+        self.self_attn = self.cross_attn = None
+        if use_self:
+            self.self_norm = nn.LayerNorm(dim)
+            self.self_attn = nn.MultiheadAttention(dim, 16, batch_first=True)
+        if use_cross:
+            self.query_norm = nn.LayerNorm(dim)
+            self.memory_norm = nn.LayerNorm(dim)
+            self.cross_attn = nn.MultiheadAttention(dim, 16, batch_first=True)
+        self.ffn = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def forward(self, hand, pointmap):
+        if self.self_attn is not None:
+            z = self.self_norm(hand)
+            hand = hand + self.self_attn(z, z, z, need_weights=False)[0]
+        if self.cross_attn is not None:
+            q, kv = self.query_norm(hand), self.memory_norm(pointmap)
+            hand = hand + self.cross_attn(q, kv, kv, need_weights=False)[0]
+        return hand + self.ffn(hand)
+
+
+class JointTransformer(Joints):
+    """Keep the baseline joint tokenizer and update its 21 tokens before generation."""
+
+    def __init__(self, output_dim, *, use_self, use_cross):
+        super().__init__(output_dim, "pointmap")
+        self.needs_pointmap_tokens = use_cross
+        self.blocks = nn.ModuleList(HandAttentionBlock(output_dim, use_self, use_cross) for _ in range(2))
+
+    def prepare(self, batch, prepared):
+        joints = super().prepare(batch, prepared)
+        if self.needs_pointmap_tokens:
+            return (*joints, prepared["pointmap_tokens"])
+        return joints
+
+    def forward(self, x):
+        hand = super().forward(x[:2])
+        pointmap = x[2] if self.needs_pointmap_tokens else None
+        for block in self.blocks:
+            hand = block(hand, pointmap)
+        return hand
+
+
 def visible_box(inputs):
     """Centre and scale of the VecSetX unit box around each view's visible object pixels (normalized pointmap)."""
     from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
@@ -120,5 +168,8 @@ CONDITIONERS = {
     "none": lambda output_dim: NoConditioner(),
     "contact": Contact,
     "joints_pointmap": lambda output_dim: Joints(output_dim, "pointmap"),
+    "joints_pointmap_self": lambda dim: JointTransformer(dim, use_self=True, use_cross=False),
+    "joints_pointmap_cross": lambda dim: JointTransformer(dim, use_self=False, use_cross=True),
+    "joints_pointmap_both": lambda dim: JointTransformer(dim, use_self=True, use_cross=True),
     "joints_vecsetx": lambda output_dim: Joints(output_dim, "vecsetx"),
 }

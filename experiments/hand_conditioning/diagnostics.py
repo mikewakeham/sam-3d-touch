@@ -85,6 +85,20 @@ def pick_donors(objects, pool_objects):
     return donors
 
 
+def shuffle_tokens(model, inputs, tokens, previous, donors):
+    """Swap normalized hand inputs before fusion. Never carry a donor's pointmap across views."""
+    indices = [max(donor, 0) for donor in donors]
+    if model.conditioner.needs_pointmap_tokens:
+        positions, offsets, pointmap = inputs
+        hand = torch.cat((positions, offsets), dim=-1)
+        pool = hand if previous is None else torch.cat((hand, previous))
+        pos, off = pool[indices].chunk(2, dim=-1)
+        return model.tokens((pos, off, pointmap)), hand
+    # With no visual fusion, swapping the encoded tokens gives the same result.
+    pool = tokens if previous is None else torch.cat((tokens, previous))
+    return pool[indices], tokens
+
+
 def attention_stats(q, k, v, count, joints):
     """One sample, [1, sequence, heads, channels]. Ratios use head outputs before to_out."""
     # Chunk queries so the full [heads, shape tokens, context tokens] matrix is never retained.
@@ -152,7 +166,7 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
     was_training = conditioner.training
     conditioner.eval()
     rows, attention = [], []
-    previous_tokens, previous_objects = None, []
+    previous, previous_objects = None, []
     for batch_index, batch in enumerate(loader):
         prepared = prepare(pipeline, batch, conditioner, device, precision)
         if no_visual and batch_index == 0:
@@ -180,13 +194,12 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
 
             if tokens is not None:
                 if isinstance(conditioner, Joints):
-                    # Preserve context length and keep RGB + pointmap unchanged.
+                    # Zero the entire extra branch, including any pointmap features it retrieved.
                     zero_pred = predict(model, x_t, t, prepared, torch.zeros_like(tokens))
                     for row, value in zip(batch_rows, per_view(zero_pred, target).tolist()):
                         row["loss_zero_hand"] = value
-                pool = tokens if previous_tokens is None else torch.cat((tokens, previous_tokens))
                 donors = pick_donors(objects, objects + previous_objects)
-                shuffled = pool[[max(donor, 0) for donor in donors]]
+                shuffled, previous = shuffle_tokens(model, prepared["conditioner_input"], tokens, previous, donors)
                 shuffled_prediction = predict(model, x_t, t, prepared, shuffled)
                 extra = {
                     "loss_shuffled": per_view(shuffled_prediction, target),
@@ -201,7 +214,7 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
                 for index, row in enumerate(batch_rows):
                     if donors[index] >= 0:
                         row.update({name: values[index].item() for name, values in extra.items()})
-                previous_tokens, previous_objects = tokens, objects
+                previous_objects = objects
         rows.extend(batch_rows)
     conditioner.train(was_training)
 
