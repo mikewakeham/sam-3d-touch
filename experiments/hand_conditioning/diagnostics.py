@@ -3,6 +3,9 @@ from collections import defaultdict
 from contextlib import contextmanager
 from statistics import mean
 import hashlib
+import random
+
+import numpy as np
 
 import torch
 import torch.distributed as dist
@@ -158,13 +161,29 @@ def check_visual_disabled(prepared):
 
 
 @torch.no_grad()
-def validate(model, pipeline, loader, device, precision, distributed, attention_batches=2, no_visual=False):
-    """Returns (rows, attention): one row per view, and per-block attention shares from the first few batches.
-
-    Use identical noise and timestep for matched, shuffled and (for joints) zeroed conditioning."""
-    generator, conditioner = model.generator, model.conditioner
+def validate(model, pipeline, loader, device, precision, distributed, seed, attention_batches=2, no_visual=False):
+    """Match train.validate's per-rank sampling. Keep paired diagnostics on their own per-view noise."""
+    conditioner = model.conditioner
     was_training = conditioner.training
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    devices = [torch.cuda.current_device()] if device.type == "cuda" else []
     conditioner.eval()
+    try:
+        with torch.random.fork_rng(devices=devices):
+            rank_seed = seed + (dist.get_rank() if distributed else 0)
+            random.seed(rank_seed)
+            np.random.seed(rank_seed)
+            torch.manual_seed(rank_seed)
+            return _validate(model, pipeline, loader, device, precision, distributed, attention_batches, no_visual)
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+        conditioner.train(was_training)
+
+
+def _validate(model, pipeline, loader, device, precision, distributed, attention_batches, no_visual):
+    generator, conditioner = model.generator, model.conditioner
+    total_loss, total_samples = 0.0, 0
     rows, attention = [], []
     previous, previous_objects = None, []
     for batch_index, batch in enumerate(loader):
@@ -174,13 +193,19 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
         targets = prepared["targets"]
         sample_ids = list(batch["sample_id"])
         objects = [sample_id.rsplit("_", 1)[0] for sample_id in sample_ids]
+        with train.amp(device, precision):
+            tokens = model.tokens(prepared["conditioner_input"])
+            val_loss = model.loss_with_tokens(targets, prepared["condition_args"], prepared["condition_kwargs"], tokens)
+        total_loss += val_loss.item() * len(sample_ids)
+        total_samples += len(sample_ids)
+
+        # Only the diagnostics below use a separate, fixed timestep and noise per sample.
         t, x0 = fixed_noise(generator, targets, sample_ids)
         x_t = generator._generate_xt(x0, targets, t)
         target = generator._generate_target(x0, targets)["shape"].float()
         visual = prepared["condition_args"][0]
 
         with train.amp(device, precision):
-            tokens = model.tokens(prepared["conditioner_input"])
             if no_visual and batch_index == 0 and tokens is not None and not torch.isfinite(tokens).all():
                 raise RuntimeError("Non-finite conditioning tokens")
             count = 0 if tokens is None else tokens.shape[1]
@@ -216,19 +241,19 @@ def validate(model, pipeline, loader, device, precision, distributed, attention_
                         row.update({name: values[index].item() for name, values in extra.items()})
                 previous_objects = objects
         rows.extend(batch_rows)
-    conditioner.train(was_training)
+    total_loss, total_samples = train.aggregate(total_loss, total_samples, device, distributed)
 
     if distributed:
         gathered = [None] * dist.get_world_size()
         dist.all_gather_object(gathered, (rows, attention))
         rows = [row for part, _ in gathered for row in part]
         attention = [item for _, part in gathered for item in part]
-    return rows, attention
+    return total_loss / total_samples, rows, attention
 
 
-def summarize(rows, attention):
+def summarize(val_loss, rows, attention):
     """Means over the validation views; shuffle numbers only over views that had a donor."""
-    metrics = {"loss/val": mean(row["loss"] for row in rows), "val/views": len(rows)}
+    metrics = {"loss/val": val_loss, "val/fixed_noise_loss": mean(row["loss"] for row in rows), "val/views": len(rows)}
     for i in range(5):
         group = [row for row in rows if min(int(row["t"] * 5), 4) == i]
         if group:

@@ -1,4 +1,4 @@
-"""Short screening run for one conditioning method, starting from SAM 3D or a pointmap checkpoint."""
+"""Train for one conditioning method, starting from SAM 3D or a pointmap checkpoint."""
 import argparse
 import copy
 import json
@@ -19,8 +19,8 @@ from torch.nn.parallel import DistributedDataParallel
 import train
 from dataloader import load_data_config
 from experiments.hand_conditioning import diagnostics
-from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly
-from experiments.hand_conditioning.data import build_loader, prepare
+from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, Joints, JointTransformer
+from experiments.hand_conditioning.data import MANO_FINGERTIPS, MANO_JOINT_BODIES, build_loader, prepare
 
 
 def parse_args():
@@ -32,10 +32,10 @@ def parse_args():
     parser.add_argument("--data-config", type=Path, default="configs/objaverse_oa_mano_v1/data_contact_hand.yaml")
     parser.add_argument("--pipeline-config", type=Path, default="checkpoints/hf/pipeline.yaml")
     parser.add_argument("--resume", action="store_true", help="Continue from last.pt in the output folder")
-    parser.add_argument("--max-steps", type=int, default=15000)
-    parser.add_argument("--val-every", type=int, default=1000)
+    parser.add_argument("--max-steps", type=int, default=50000)
+    parser.add_argument("--val-every", type=int, default=2500)
     parser.add_argument("--val-at-start", action="store_true", help="Also validate before the first optimizer step")
-    parser.add_argument("--val-views-per-object", type=int, default=2)
+    parser.add_argument("--val-views-per-object", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=4, help="Per GPU")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--val-workers", type=int, default=2)
@@ -68,7 +68,9 @@ class Model(torch.nn.Module):
         return tokens if tokens is None else self.token_scale * tokens
 
     def forward(self, targets, condition_args, condition_kwargs, conditioner_input):
-        tokens = self.tokens(conditioner_input)
+        return self.loss_with_tokens(targets, condition_args, condition_kwargs, self.tokens(conditioner_input))
+
+    def loss_with_tokens(self, targets, condition_args, condition_kwargs, tokens):
         kwargs = dict(condition_kwargs)
         if tokens is not None:
             kwargs["touch_tokens"] = tokens
@@ -98,6 +100,34 @@ def load_init(model, path):
     return len(state), len(fresh), checkpoint["step"]
 
 
+def describe_conditioner(args, conditioner, width):
+    """Save the reconstruction recipe alongside the trainable weights, including non-parameter choices."""
+    config = dict(version=1, name=args.conditioner, output_dim=width, token_scale=args.token_scale,
+                  no_visual=args.no_visual, data_options=conditioner.data_options)
+    if isinstance(conditioner, Joints):
+        config.update(frame=conditioner.frame, bands=conditioner.basis.shape[1] // 3,
+                      bodies=MANO_JOINT_BODIES, fingertips=MANO_FINGERTIPS,
+                      position_divisor=16, hand_length_chain=conditioner.MIDDLE_FINGER)
+    if isinstance(conditioner, JointTransformer):
+        block = conditioner.blocks[0]
+        config.update(depth=len(conditioner.blocks), self_attention=block.self_attn is not None,
+                      pointmap_attention=block.cross_attn is not None,
+                      heads=(block.self_attn or block.cross_attn).num_heads,
+                      ffn_width=block.ffn[1].out_features, activation="GELU", pre_norm=True,
+                      pointmap_streams=["pointmap", "rgb_pointmap"] if conditioner.needs_pointmap_tokens else [])
+    return config
+
+
+def save_checkpoint(path, state):
+    """Keep the previous checkpoint usable if a write fails."""
+    tmp = path.with_suffix(".pt.tmp")
+    try:
+        torch.save(state, tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def main():
     args = parse_args()
     last_path = args.output_dir / "last.pt"
@@ -125,6 +155,7 @@ def main():
     if args.no_visual and conditioner.needs_pointmap_tokens:
         raise ValueError(f"{args.conditioner} requires visual pointmap tokens, remove --no-visual")
     model = Model(pipeline.ss_generator, conditioner, args.token_scale)
+    conditioner_config = describe_conditioner(args, conditioner, pipeline.backbone.cond_channels)
 
     train_loader = build_loader(data_config, type(conditioner), args.batch_size, args.workers,
                                 shuffle=True, distributed=distributed)
@@ -145,12 +176,16 @@ def main():
     if args.init is not None:
         loaded, fresh, step_offset = load_init(model, args.init)
     reference = diagnostics.snapshot_cross_attention(model) if main_process else None
-    step, wandb_id = 0, None
+    step, wandb_id, best_loss = 0, None, float("inf")
     if args.resume:
         checkpoint = torch.load(last_path, map_location="cpu", weights_only=False)
+        if checkpoint.get("conditioner_config", conditioner_config) != conditioner_config:
+            raise ValueError("Checkpoint conditioner configuration differs from this run")
+        best_loss = checkpoint.get("best_loss", float("inf"))
         train.load_trainable_state_dict(model, checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         step, wandb_id = checkpoint["step"], checkpoint["wandb_id"]
+        del checkpoint
 
     raw_model = model
     if distributed:
@@ -165,6 +200,8 @@ def main():
             "world_size": world_size,
             "global_batch_size": args.batch_size * world_size,
             "data": data_config,
+            "conditioner_config": conditioner_config,
+            "validation": {"loss": "generator.loss", "seed": seed + 1, "data": val_config},
         }
         if not args.resume:
             with open(args.output_dir / "config.yaml", "w") as file:
@@ -203,14 +240,14 @@ def main():
 
     def validate():
         start = time.perf_counter()
-        rows, attention = diagnostics.validate(
-            raw_model, pipeline, val_loader, device, args.precision, distributed, no_visual=args.no_visual)
+        val_loss, rows, attention = diagnostics.validate(
+            raw_model, pipeline, val_loader, device, args.precision, distributed, seed=seed + 1, no_visual=args.no_visual)
         if not main_process:
-            return
+            return val_loss
         with open(args.output_dir / "val_per_view.jsonl", "a") as file:
             for row in rows:
                 file.write(json.dumps({"step": step, **row}) + "\n")
-        metrics = diagnostics.summarize(rows, attention)
+        metrics = diagnostics.summarize(val_loss, rows, attention)
         metrics.update(diagnostics.cross_attention_drift(raw_model, reference))
         metrics["val/seconds"] = time.perf_counter() - start
         log(metrics)
@@ -218,17 +255,36 @@ def main():
         print(f"step {step}/{args.max_steps} val_loss {metrics['loss/val']:.6f}{gap} "
               f"({metrics['val/seconds']:.0f} s)", flush=True)
 
-    def save():
+        return val_loss
+
+    def validate_and_save():
+        nonlocal best_loss
+        val_loss = validate()
+        improved = val_loss < best_loss
+        best_loss = min(best_loss, val_loss)
         if main_process:
-            torch.save({
+            epoch_index, batch_index = divmod(step, len(train_loader))
+            state = {
                 "model": train.trainable_state_dict(raw_model),
                 "optimizer": optimizer.state_dict(),
-                "step": step,
+                "step": step, "global_step": step + step_offset,
+                "epoch": epoch_index, "batch_in_epoch": batch_index,
+                "best_loss": best_loss, "val_loss": val_loss,
                 "wandb_id": run.id,
-            }, last_path)
+                "mode": "hand_conditioning",
+                "train_scope": args.train_scope,
+                "cross_attention_scope": args.cross_attention_scope,
+                "conditioner_config": conditioner_config,
+                "run_config": config,
+            }
+            save_checkpoint(last_path, state)
+            if improved:
+                save_checkpoint(args.output_dir / "best.pt", state)
+        if distributed:
+            torch.distributed.barrier()
 
     if args.val_at_start and step == 0:
-        validate()
+        validate_and_save()
 
     conditioner.train()
     epoch, start_batch = divmod(step, len(train_loader))
@@ -270,8 +326,7 @@ def main():
                 print(f"step {step}/{args.max_steps} loss {mean_loss:.6f} "
                       f"throughput {samples / seconds:.2f} samples/s", flush=True)
             if step % args.val_every == 0 or step == args.max_steps:
-                validate()
-                save()
+                validate_and_save()
                 log_start = time.perf_counter()
             if step >= args.max_steps:
                 break

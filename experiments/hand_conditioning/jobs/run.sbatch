@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=64
 #SBATCH --mem=256G
 #SBATCH --gres=gpu:4
-#SBATCH --time=04:00:00
+#SBATCH --time=16:00:00
 #SBATCH --output=/dev/null
 #SBATCH --error=/dev/null
 
