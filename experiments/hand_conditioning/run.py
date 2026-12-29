@@ -114,6 +114,7 @@ def describe_conditioner(args, conditioner, width):
                       pointmap_attention=block.cross_attn is not None,
                       heads=(block.self_attn or block.cross_attn).num_heads,
                       ffn_width=block.ffn[1].out_features, activation="GELU", pre_norm=True,
+                      output_norm="LayerNorm",
                       pointmap_streams=["pointmap", "rgb_pointmap"] if conditioner.needs_pointmap_tokens else [])
     return config
 

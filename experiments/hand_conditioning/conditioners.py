@@ -135,6 +135,7 @@ class JointTransformer(Joints):
         super().__init__(output_dim, "pointmap")
         self.needs_pointmap_tokens = use_cross
         self.blocks = nn.ModuleList(HandAttentionBlock(output_dim, use_self, use_cross) for _ in range(2))
+        self.output_norm = nn.LayerNorm(output_dim)
 
     def prepare(self, batch, prepared):
         joints = super().prepare(batch, prepared)
@@ -147,7 +148,7 @@ class JointTransformer(Joints):
         pointmap = x[2] if self.needs_pointmap_tokens else None
         for block in self.blocks:
             hand = block(hand, pointmap)
-        return hand
+        return self.output_norm(hand)
 
 
 def visible_box(inputs):
