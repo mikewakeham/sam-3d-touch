@@ -1,5 +1,6 @@
 import argparse
 import copy
+import json
 from contextlib import contextmanager
 import os
 import random
@@ -54,6 +55,8 @@ def parse_args():
                         help="Validate every N optimizer steps and at training end (default: epoch end only)")
     parser.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument("--no-touch", action="store_true")
+    parser.add_argument("--touch-fusion", choices=["concat", "decoupled"], default="concat",
+                        help="Use joint attention or separate visual and touch attention in shape blocks")
     parser.add_argument("--no-pointmap", action="store_true")
     parser.add_argument(
         "--shared-pointmap-normalization",
@@ -100,6 +103,11 @@ def parse_args():
     if args.train_scope is not None and args.cross_attention_scope is not None:
         parser.error("Use --train-scope or legacy --cross-attention-scope, not both")
     args.train_scope = resolve_train_scope(args.train_scope, args.cross_attention_scope or "full")
+    if args.touch_fusion == "decoupled":
+        if args.no_touch or args.no_visual:
+            parser.error("Decoupled fusion requires both visual and touch conditioning")
+        if args.train_scope != "shape_cross_attention" or args.cross_attention_learning_rate <= 0:
+            parser.error("Decoupled fusion requires trainable full shape cross-attention")
     args.cross_attention_scope = "kv" if args.train_scope == "shape_cross_attention_kv" else "full"
     return args
 
@@ -263,7 +271,7 @@ class TouchTrainingModel(torch.nn.Module):
     def __init__(self, generator, touch_encoder=None, no_pointmap=False, oracle_point_frame=False,
                  visual_dropout=0.0, constant_touch=False, no_visual=False,
                  shared_pointmap_normalization=False, joint_pointmap_points=None,
-                 pose_training_config=None):
+                 pose_training_config=None, touch_fusion="concat"):
         super().__init__()
         self.generator = generator
         self.touch_encoder = touch_encoder
@@ -275,6 +283,20 @@ class TouchTrainingModel(torch.nn.Module):
             "oracle_point_frame": oracle_point_frame,
         }
         # Omit the default to preserve legacy checkpoint metadata.
+        if touch_fusion == "decoupled":
+            from sam3d_objects.model.backbone.tdfy_dit.modules.attention.decoupled_attention import (
+                DecoupledCrossAttention,
+            )
+            if touch_encoder is None or no_visual:
+                raise ValueError("Decoupled fusion requires visual and touch conditioning")
+            # Training and evaluation both construct this wrapper after loading
+            # SAM 3D and before selecting trainable parameters or restoring a run.
+            for block in generator.reverse_fn.backbone.blocks:
+                source = block.cross_attn["shape"]
+                block.cross_attn["shape"] = DecoupledCrossAttention(source).train(source.training)
+            self.conditioning_config["touch_fusion"] = touch_fusion
+        elif touch_fusion != "concat":
+            raise ValueError(f"Unknown touch fusion: {touch_fusion}")
         if no_visual:
             self.conditioning_config["no_visual"] = True
         if shared_pointmap_normalization:
@@ -942,6 +964,26 @@ def report_skipped_views(device, distributed, main_process, run, global_step):
         run.log({"global_step": global_step, "data/skipped_view_share": share})
 
 
+def log_metrics(run, args, metrics, local_only=None):
+    run.log(metrics)
+    if args.touch_fusion == "decoupled":
+        with (args.output_dir / "metrics.jsonl").open("a") as file:
+            print(json.dumps({**metrics, **(local_only or {})}), file=file)
+
+
+def decoupled_metrics(layers, device):
+    """Rank-local branch diagnostics, sampled before gradient clipping."""
+    rms = torch.stack([layer.branch_rms for layer in layers])
+    metrics = {
+        "gradients/visual_kv": gradient_norm(p for layer in layers for p in layer.to_kv.parameters()),
+        "gradients/touch_kv": gradient_norm(p for layer in layers for p in layer.to_kv_touch.parameters()),
+        "attention/touch_to_visual_rms": (rms[:, 1] / rms[:, 0].clamp_min(1e-12)).mean().item(),
+    }
+    if device.type == "cuda":
+        metrics["performance/peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+    return metrics
+
+
 def train_epoch(
     pipeline, model, raw_model, loader, optimizer, parameters,
     device, args, epoch, step, total_train_steps, world_size,
@@ -954,6 +996,10 @@ def train_epoch(
         loader.generator.manual_seed(seed + epoch)
     if raw_model.touch_encoder is not None:
         raw_model.touch_encoder.train()
+
+    decoupled_layers = []
+    if main_process and raw_model.conditioning_config.get("touch_fusion") == "decoupled":
+        decoupled_layers = [block.cross_attn["shape"] for block in pipeline.backbone.blocks]
 
     total_loss = 0.0
     total_samples = 0
@@ -973,6 +1019,9 @@ def train_epoch(
             or batch_index + 1 == len(loader)
             or (args.max_steps and step + 1 >= args.max_steps)
         )
+        if should_log:
+            for layer in decoupled_layers:
+                layer.record_rms = True
         with token_magnitudes(raw_model, enabled=main_process and should_log, pipeline=pipeline) as token_metrics:
             prepared = prepare_batch(
                 pipeline, batch, device, args.precision,
@@ -990,6 +1039,11 @@ def train_epoch(
             with amp(device, args.precision):
                 loss = model(*prepared, visual_drop_mask=drop_mask)
         loss.backward()
+        branch_metrics = None
+        if decoupled_layers and should_log:
+            branch_metrics = decoupled_metrics(decoupled_layers, device)
+            for layer in decoupled_layers:
+                layer.record_rms = False
         component_gradients = (
             component_gradient_norms(raw_model, include_parameters=True)
             if main_process and should_log
@@ -1069,7 +1123,7 @@ def train_epoch(
                 metrics.update(token_metrics)
                 for group in optimizer.param_groups:
                     metrics[f"learning_rate/{group['name']}"] = group["lr"]
-                run.log(metrics)
+                log_metrics(run, args, metrics, branch_metrics)
             total_loss = 0.0
             total_samples = 0
             total_dropped = 0
@@ -1250,6 +1304,7 @@ def main():
         shared_pointmap_normalization=args.shared_pointmap_normalization,
         joint_pointmap_points=(1024 if args.joint_pointmap and data_config.get('touch', {}).get('source') in ('touch_patches', 'grasp_contact') else None),
         pose_training_config=pipeline.pose_training_config,
+        touch_fusion=args.touch_fusion,
     )
     optimizer, parameters = build_optimizer(touch_encoder, pipeline.backbone, args)
     if args.no_touch:
@@ -1378,8 +1433,8 @@ def main():
 
         if main_process:
             components = raw_model.validation_loss_components
-            run.log({"global_step": current_step + step_offset, "loss/val": val_loss,
-                     **getattr(raw_model, "validation_loss_components", {})})
+            log_metrics(run, args, {"global_step": current_step + step_offset, "loss/val": val_loss,
+                                    **getattr(raw_model, "validation_loss_components", {})})
             progress = (
                 f"step {current_step}/{args.max_steps}"
                 if args.max_steps

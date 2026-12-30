@@ -143,6 +143,7 @@ class SparseStructureFlowModel(nn.Module):
         t: torch.Tensor,
         cond: torch.Tensor,
         d: torch.Tensor = None,
+        touch_count: int = 0,
     ) -> torch.Tensor:
         t_emb = self.t_embedder(t)
         if d is not None:
@@ -160,7 +161,7 @@ class SparseStructureFlowModel(nn.Module):
         cond = cond.type(self.dtype)
 
         for block in self.blocks:
-            h = block(h, t_emb, cond)
+            h = block(h, t_emb, cond, touch_count=touch_count)
 
         h = _pytree.tree_map(
             partial(self._cast_type, dtype=input_dtype),
@@ -222,7 +223,8 @@ class SparseStructureFlowTdfyWrapper(SparseStructureFlowModel):
 
         # concatenate input
         latent_dict = self.project_input(latents_dict)
-        output = super().forward(latent_dict, t, cond, d)
+        touch_count = touch_tokens.shape[1] if touch_tokens is not None else 0
+        output = super().forward(latent_dict, t, cond, d, touch_count=touch_count)
 
         # split input to multiple output modalities
         output_latents = self.project_output(output)

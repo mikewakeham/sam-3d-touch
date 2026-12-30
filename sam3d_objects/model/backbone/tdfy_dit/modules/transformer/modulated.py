@@ -5,6 +5,7 @@ from torch.utils import _pytree
 import torch
 import torch.nn as nn
 from ..attention import MultiHeadAttention, MOTMultiHeadSelfAttention
+from ..attention.decoupled_attention import DecoupledCrossAttention
 from ..norm import LayerNorm32
 from .blocks import FeedForwardNet
 
@@ -261,7 +262,9 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
     def _apply_module(self, h, module):
         return module(h)
 
-    def _apply_cross_attn(self, h, cross_attn, context):
+    def _apply_cross_attn(self, h, cross_attn, context, touch_count):
+        if isinstance(cross_attn, DecoupledCrossAttention):
+            return cross_attn(h, context, touch_count=touch_count)
         return cross_attn(h, context)
 
     def _apply_msa(self, h, scale_msa, shift_msa):
@@ -280,7 +283,7 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
     def _moduledict_to_dict(self, module):
         return {key: module for key, module in module.items()}
 
-    def _forward(self, x: torch.Tensor, mod: torch.Tensor, context: torch.Tensor):
+    def _forward(self, x: torch.Tensor, mod: torch.Tensor, context: torch.Tensor, touch_count: int):
         if self.share_mod:
             shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
                 6, dim=1
@@ -306,7 +309,7 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
         )
         h = _pytree.tree_map(self._apply_module, x, self._moduledict_to_dict(self.norm2))
         h = _pytree.tree_map(
-            partial(self._apply_cross_attn, context=context),
+            partial(self._apply_cross_attn, context=context, touch_count=touch_count),
             h,
             self._moduledict_to_dict(self.cross_attn),
         )
@@ -332,10 +335,10 @@ class MOTModulatedTransformerCrossBlock(nn.Module):
         )
         return x
 
-    def forward(self, x: Dict, mod: torch.Tensor, context: torch.Tensor):
+    def forward(self, x: Dict, mod: torch.Tensor, context: torch.Tensor, touch_count: int = 0):
         if self.use_checkpoint:
             return torch.utils.checkpoint.checkpoint(
-                self._forward, x, mod, context, use_reentrant=False
+                self._forward, x, mod, context, touch_count, use_reentrant=False
             )
         else:
-            return self._forward(x, mod, context)
+            return self._forward(x, mod, context, touch_count)
