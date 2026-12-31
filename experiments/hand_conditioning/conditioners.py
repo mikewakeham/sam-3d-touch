@@ -12,6 +12,7 @@ class Conditioner(nn.Module):
     forward(x): tokens [B, N, 1024], appended after the image/pointmap tokens. None = no extra tokens.
     """
     data_options = {"include_touch": False}
+    decoupled = False
     raw_contact = False
     needs_pointmap_tokens = False
 
@@ -103,6 +104,14 @@ class Joints(Conditioner):
         return self.mlp(features) + self.joint_embedding
 
 
+class DecoupledJoints(Joints):
+    """Same pointmap-frame MLP, separate softmax and KV in the shape backbone."""
+    decoupled = True
+
+    def __init__(self, output_dim):
+        super().__init__(output_dim, "pointmap")
+
+
 class HandAttentionBlock(nn.Module):
     """Pre-norm attention updates to the joints, followed by one feed-forward update."""
 
@@ -169,6 +178,7 @@ CONDITIONERS = {
     "none": lambda output_dim: NoConditioner(),
     "contact": Contact,
     "joints_pointmap": lambda output_dim: Joints(output_dim, "pointmap"),
+    "joints_pointmap_decoupled": DecoupledJoints,
     "joints_pointmap_self": lambda dim: JointTransformer(dim, use_self=True, use_cross=False),
     "joints_pointmap_cross": lambda dim: JointTransformer(dim, use_self=False, use_cross=True),
     "joints_pointmap_both": lambda dim: JointTransformer(dim, use_self=True, use_cross=True),

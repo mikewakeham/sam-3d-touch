@@ -17,7 +17,7 @@ MANO_JOINT_BODIES = [2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22]
 MANO_FINGERTIPS = [320, 443, 671, 554, 744]
 
 
-def load_mano(record, root):
+def load_mano(record, root, *, articulation=False):
     """The view's 21 hand joints (16 MANO joints, then 5 fingertips) in the SAM camera frame."""
     with open(root / record["grasp_views_path"]) as file:
         view = json.load(file)["views"][record["grasp_view_index"]]
@@ -29,13 +29,21 @@ def load_mano(record, root):
     with np.load(root / record["camera_path"], allow_pickle=False) as camera:
         transform = np.diag([-1., -1., 1., 1.]) @ camera["T_camera_from_object"]
     joints = joints @ transform[:3, :3].T + transform[:3, 3]
-    return {"hand_joints": torch.from_numpy(joints.astype(np.float32))}
+    result = {"hand_joints": torch.from_numpy(joints.astype(np.float32))}
+    if articulation:
+        wrist = np.asarray(view["body_xmat"][MANO_JOINT_BODIES[0]]).reshape(3, 3)
+        result.update(wrist_rotation=torch.tensor(transform[:3, :3] @ wrist, dtype=torch.float32),
+                      grasp_type=str(view["type"]).split("_")[0], hand_object=record["object_id"])
+    return result
 
 
 class ConditionerDataset(Dataset):
     def __init__(self, config, conditioner_class):
         self.base = TouchDataset(config, **conditioner_class.data_options)
         self.load = conditioner_class.load  # a plain function, so workers never copy the model
+        if conditioner_class.decoupled and config["dataset"]["split"] == "val":
+            from functools import partial
+            self.load = partial(load_mano, articulation=True)
         self.records = {record["sample_id"]: record for record in self.base.records}
 
     def __len__(self):

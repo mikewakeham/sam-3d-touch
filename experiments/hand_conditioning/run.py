@@ -19,7 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 import train
 from dataloader import load_data_config
 from experiments.hand_conditioning import diagnostics
-from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, Joints, JointTransformer
+from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, DecoupledJoints, Joints, JointTransformer
 from experiments.hand_conditioning.data import MANO_FINGERTIPS, MANO_JOINT_BODIES, build_loader, prepare
 
 
@@ -51,6 +51,9 @@ def parse_args():
     args = parser.parse_args()
     # Same trained weights as the mano_v1 runs: the shape cross-attention and its norm in every block.
     args.train_scope, args.cross_attention_scope = "shape_cross_attention", "full"
+    if CONDITIONERS[args.conditioner] is DecoupledJoints and (
+            args.no_visual or args.cross_attention_learning_rate <= 0):
+        parser.error("Decoupled joints require visual tokens and trainable shape cross-attention")
     return args
 
 
@@ -62,6 +65,13 @@ class Model(torch.nn.Module):
         self.generator = generator
         self.conditioner = conditioner
         self.token_scale = token_scale
+        if conditioner.decoupled:
+            from sam3d_objects.model.backbone.tdfy_dit.modules.attention.decoupled_attention import (
+                DecoupledCrossAttention,
+            )
+            for block in generator.reverse_fn.backbone.blocks:
+                source = block.cross_attn["shape"]
+                block.cross_attn["shape"] = DecoupledCrossAttention(source).train(source.training)
 
     def tokens(self, conditioner_input):
         tokens = self.conditioner(conditioner_input)
@@ -89,6 +99,14 @@ def load_init(model, path):
     wrong_shape = [name for name in state if state[name].shape != parameters[name].shape]
     if wrong_shape:
         raise ValueError(f"Checkpoint weight shapes differ, e.g. {wrong_shape[:3]}")
+    # A pointmap-only checkpoint updates visual KV after the wrapper's initial copy.
+    if model.conditioner.decoupled:
+        for name in parameters:
+            if ".to_kv_touch." in name:
+                visual = name.replace(".to_kv_touch.", ".to_kv.")
+                if name in state or visual not in state:
+                    raise ValueError("--init requires a pointmap-only checkpoint with visual KV weights")
+                state[name] = state[visual]
     fresh = [name for name in parameters if name not in state]
     outside = [name for name in fresh if not name.startswith("conditioner.")]
     if outside:
@@ -104,6 +122,8 @@ def describe_conditioner(args, conditioner, width):
     """Save the reconstruction recipe alongside the trainable weights, including non-parameter choices."""
     config = dict(version=1, name=args.conditioner, output_dim=width, token_scale=args.token_scale,
                   no_visual=args.no_visual, data_options=conditioner.data_options)
+    if conditioner.decoupled:
+        config["touch_fusion"] = "decoupled"
     if isinstance(conditioner, Joints):
         config.update(frame=conditioner.frame, bands=conditioner.basis.shape[1] // 3,
                       bodies=MANO_JOINT_BODIES, fingertips=MANO_FINGERTIPS,
@@ -247,7 +267,8 @@ def main():
             return val_loss
         with open(args.output_dir / "val_per_view.jsonl", "a") as file:
             for row in rows:
-                file.write(json.dumps({"step": step, **row}) + "\n")
+                view = {key: value for key, value in row.items() if key != "articulation_gap"}
+                file.write(json.dumps({"step": step, **view}) + "\n")
         metrics = diagnostics.summarize(val_loss, rows, attention)
         metrics.update(diagnostics.cross_attention_drift(raw_model, reference))
         metrics["val/seconds"] = time.perf_counter() - start

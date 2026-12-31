@@ -102,6 +102,32 @@ def shuffle_tokens(model, inputs, tokens, previous, donors):
     return pool[indices], tokens
 
 
+def shuffle_articulation(batch, bank):
+    """Swap wrist-local fingers within grasp type, preserving the recipient's wrist and hand length.
+
+    Keep the two most recent distinct objects per type on this rank. Early views
+    without a different-object match are excluded from the paired statistic.
+    """
+    joints = batch["hand_joints"]
+    rotation = batch["wrist_rotation"]
+    chain = joints[:, Joints.MIDDLE_FINGER]
+    length = chain.diff(dim=1).norm(dim=-1).sum(dim=1)[:, None, None]
+    local = ((joints - joints[:, :1]) @ rotation) / length
+    swapped = joints.clone()
+    valid = []
+    for i, (category, obj) in enumerate(zip(batch["grasp_type"], batch["hand_object"])):
+        pool = bank[category]
+        donor = next((pool[key] for key in reversed(pool) if key != obj), None)
+        if donor is not None:
+            swapped[i] = joints[i, :1] + (donor @ rotation[i].T) * length[i]
+            valid.append(i)
+        pool.pop(obj, None)
+        pool[obj] = local[i].clone()
+        if len(pool) > 2:
+            del pool[next(iter(pool))]
+    return swapped, valid
+
+
 def attention_stats(q, k, v, count, joints):
     """One sample, [1, sequence, heads, channels]. Ratios use head outputs before to_out."""
     # Chunk queries so the full [heads, shape tokens, context tokens] matrix is never retained.
@@ -186,6 +212,7 @@ def _validate(model, pipeline, loader, device, precision, distributed, attention
     total_loss, total_samples = 0.0, 0
     rows, attention = [], []
     previous, previous_objects = None, []
+    articulation_bank = defaultdict(dict)
     for batch_index, batch in enumerate(loader):
         prepared = prepare(pipeline, batch, conditioner, device, precision)
         if no_visual and batch_index == 0:
@@ -209,7 +236,9 @@ def _validate(model, pipeline, loader, device, precision, distributed, attention
             if no_visual and batch_index == 0 and tokens is not None and not torch.isfinite(tokens).all():
                 raise RuntimeError("Non-finite conditioning tokens")
             count = 0 if tokens is None else tokens.shape[1]
-            with attention_share(model, count, batch_index < attention_batches and count > 0) as shares:
+            # Shared attention mass is undefined when each branch has its own softmax.
+            measure_share = batch_index < attention_batches and count > 0 and not conditioner.decoupled
+            with attention_share(model, count, measure_share) as shares:
                 prediction = predict(model, x_t, t, prepared, tokens)
             if shares:
                 attention.append({**shares, "uniform": count / (count + visual.shape[1])})
@@ -223,6 +252,14 @@ def _validate(model, pipeline, loader, device, precision, distributed, attention
                     zero_pred = predict(model, x_t, t, prepared, torch.zeros_like(tokens))
                     for row, value in zip(batch_rows, per_view(zero_pred, target).tolist()):
                         row["loss_zero_hand"] = value
+                if conditioner.decoupled:
+                    swapped, valid = shuffle_articulation(batch, articulation_bank)
+                    if valid:
+                        swapped_input = conditioner.prepare({"hand_joints": swapped}, prepared)
+                        swapped_pred = predict(model, x_t, t, prepared, model.tokens(swapped_input))
+                        gaps = per_view(swapped_pred, target) - loss
+                        for index in valid:
+                            batch_rows[index]["articulation_gap"] = gaps[index].item()
                 donors = pick_donors(objects, objects + previous_objects)
                 shuffled, previous = shuffle_tokens(model, prepared["conditioner_input"], tokens, previous, donors)
                 shuffled_prediction = predict(model, x_t, t, prepared, shuffled)
@@ -263,6 +300,10 @@ def summarize(val_loss, rows, attention):
             gaps = [row["loss_shuffled"] - row["loss"] for row in group if "loss_shuffled" in row]
             if gaps:
                 metrics[f"{prefix}/shuffle_gap"] = mean(gaps)
+    articulation = [row["articulation_gap"] for row in rows if "articulation_gap" in row]
+    if articulation:
+        metrics["val/articulation_shuffle_gap"] = mean(articulation)
+        metrics["val/articulation_shuffle_views"] = len(articulation)
     zero_gaps = [row["loss_zero_hand"] - row["loss"] for row in rows if "loss_zero_hand" in row]
     if zero_gaps:
         metrics["val/zero_hand_gap"] = mean(zero_gaps)
