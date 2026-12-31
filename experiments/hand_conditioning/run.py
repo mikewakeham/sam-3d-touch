@@ -19,7 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 import train
 from dataloader import load_data_config
 from experiments.hand_conditioning import diagnostics
-from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, DecoupledJoints, Joints, JointTransformer
+from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, Joints, JointTransformer
 from experiments.hand_conditioning.data import MANO_FINGERTIPS, MANO_JOINT_BODIES, build_loader, prepare
 
 
@@ -51,7 +51,7 @@ def parse_args():
     args = parser.parse_args()
     # Same trained weights as the mano_v1 runs: the shape cross-attention and its norm in every block.
     args.train_scope, args.cross_attention_scope = "shape_cross_attention", "full"
-    if CONDITIONERS[args.conditioner] is DecoupledJoints and (
+    if getattr(CONDITIONERS[args.conditioner], "decoupled", False) and (
             args.no_visual or args.cross_attention_learning_rate <= 0):
         parser.error("Decoupled joints require visual tokens and trainable shape cross-attention")
     return args

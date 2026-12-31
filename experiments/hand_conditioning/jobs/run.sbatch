@@ -20,6 +20,7 @@ export WANDB_RUN_GROUP=hand_conditioning
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_decoupled
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_self
+# sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_self_decoupled
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_cross
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_pointmap_both
 # sbatch experiments/hand_conditioning/jobs/run.sbatch joints_vecsetx

@@ -160,6 +160,14 @@ class JointTransformer(Joints):
         return self.output_norm(hand)
 
 
+class DecoupledSelfJoints(JointTransformer):
+    """Use the self-attention encoder with separate shape-to-hand attention."""
+    decoupled = True
+
+    def __init__(self, output_dim):
+        super().__init__(output_dim, use_self=True, use_cross=False)
+
+
 def visible_box(inputs):
     """Centre and scale of the VecSetX unit box around each view's visible object pixels (normalized pointmap)."""
     from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
@@ -180,6 +188,7 @@ CONDITIONERS = {
     "joints_pointmap": lambda output_dim: Joints(output_dim, "pointmap"),
     "joints_pointmap_decoupled": DecoupledJoints,
     "joints_pointmap_self": lambda dim: JointTransformer(dim, use_self=True, use_cross=False),
+    "joints_pointmap_self_decoupled": DecoupledSelfJoints,
     "joints_pointmap_cross": lambda dim: JointTransformer(dim, use_self=False, use_cross=True),
     "joints_pointmap_both": lambda dim: JointTransformer(dim, use_self=True, use_cross=True),
     "joints_vecsetx": lambda output_dim: Joints(output_dim, "vecsetx"),
