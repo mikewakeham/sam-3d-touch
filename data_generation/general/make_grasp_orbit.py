@@ -125,13 +125,15 @@ def main():
     p.add_argument('--resolution', type=int, default=768)
     p.add_argument('--samples', type=int, default=16)
     p.add_argument('--frames', type=int, default=120)
-    p.add_argument('--every', type=int, default=1, help='Render every Nth frame')
+    p.add_argument('--every', type=int, help='Render every Nth frame; default: only the frames the GIF shows, all with --mp4')
     p.add_argument('--points', type=int, default=4096, help='Contact points shown per side')
     p.add_argument('--fps', type=int, default=20)
     p.add_argument('--gif-fps', type=int, default=10)
     p.add_argument('--mp4', action='store_true')
     p.add_argument('--overwrite', action='store_true')
     args = p.parse_args()
+    if args.every is None:
+        args.every = 1 if args.mp4 else max(1, args.fps // args.gif_fps)
     if bool(args.sample_id) == args.all_samples:
         p.error('give --sample-id or --all-samples')
     if args.object and not args.sample_id:
