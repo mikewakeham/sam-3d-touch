@@ -13,7 +13,7 @@ from render_blender import clear_scene, load_object, freeze_geometry, normalize_
     initialize_lighting, initialize_camera  # noqa: E402
 from render_grasp_views import add_hand, HAND_COLOR  # noqa: E402
 
-# Frame folders each orbit is made from; rgb is always rendered (make_grasp_orbit.py crops every orbit to it).
+# Frame folders each orbit is made from.
 PASSES = {'input_mesh_hand_textured': ['rgb'], 'input_mesh_hand_contact': ['ghost', 'points'],
           'input_mesh_hand_handcontact': ['ghost', 'hand_points'], 'input_mesh_contact': ['mesh_contact'],
           'input_hand_handcontact': ['hand_handcontact']}
@@ -132,8 +132,8 @@ def main():
     camera.data.lens = camera.data.sensor_width / (2 * np.tan(np.radians(fov) / 2))
     scene = bpy.context.scene; scene.cycles.transparent_max_bounces = 16
     orbits = [name for name in args.orbits if hand_dots is not None or 'handcontact' not in name]
-    modes = ['rgb'] + [m for m in ('ghost', 'points', 'hand_points', 'mesh_contact', 'hand_handcontact')
-                       if any(m in PASSES[name] for name in orbits)]
+    modes = [m for m in ('rgb', 'ghost', 'points', 'hand_points', 'mesh_contact', 'hand_handcontact')
+             if any(m in PASSES[name] for name in orbits)]
     for mode in modes:
         for obj in objects:
             obj.hide_render = mode in ('points', 'hand_points', 'hand_handcontact'); obj.data.materials.clear()
