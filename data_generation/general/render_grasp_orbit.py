@@ -13,10 +13,13 @@ from render_blender import clear_scene, load_object, freeze_geometry, normalize_
     initialize_lighting, initialize_camera  # noqa: E402
 from render_grasp_views import add_hand, HAND_COLOR  # noqa: E402
 
-# Frame folders each orbit is made from.
+# Frame folders each orbit is made from: a base, and the dots laid over it.
 PASSES = {'input_mesh_hand_textured': ['rgb'], 'input_mesh_hand_contact': ['ghost', 'points'],
-          'input_mesh_hand_handcontact': ['ghost', 'hand_points'], 'input_mesh_contact': ['mesh_contact'],
-          'input_hand_handcontact': ['hand_handcontact']}
+          'input_mesh_hand_handcontact': ['ghost', 'hand_points'], 'input_mesh_contact': ['mesh', 'points_on_mesh'],
+          'input_hand_handcontact': ['hand', 'hand_points_on_hand']}
+# Solid surfaces are rendered in Cycles as in the dataset; see-through surfaces and dots in EEVEE, which blends
+# transparency exactly (Cycles leaves grain at these opacities) and needs no denoiser.
+CYCLES = ('rgb', 'mesh', 'hand')
 
 
 def material(name, color, opacity=1., emission=False):
@@ -121,8 +124,15 @@ def main():
     object_ghost = material('Object ghost', (.5, .55, .6), .10)
     point_mat = material('Contacts', (1., .22, .025), emission=True)
     hand_point_mat = material('Hand contacts', (.025, .22, 1.), emission=True)
-    dots = point_mesh(points, .004, point_mat)
-    hand_dots = point_mesh(hand_points, .004, hand_point_mat) if hand_points is not None else None
+    dots = point_mesh(points, .002, point_mat)
+    hand_dots = point_mesh(hand_points, .002, hand_point_mat) if hand_points is not None else None
+    # Hides the dots behind a surface without drawing the surface (points_on_mesh, hand_points_on_hand).
+    holdout = bpy.data.materials.new('Holdout'); holdout.use_nodes = True
+    holdout.node_tree.links.new(holdout.node_tree.nodes.new('ShaderNodeHoldout').outputs[0],
+                                holdout.node_tree.nodes.get('Material Output').inputs['Surface'])
+    for ghost in (hand_ghost, object_ghost):
+        ghost.surface_render_method = 'BLENDED'; ghost.use_backface_culling = False
+        ghost.use_transparency_overlap = True
     original = {o.name: list(o.data.materials) for o in objects}
 
     initialize_render(args.resolution, device=args.device, samples=args.samples)
@@ -130,21 +140,23 @@ def main():
     camera.constraints.remove(camera.constraints[0])
     camera.data.clip_start = .005
     camera.data.lens = camera.data.sensor_width / (2 * np.tan(np.radians(fov) / 2))
-    scene = bpy.context.scene; scene.cycles.transparent_max_bounces = 16
+    scene = bpy.context.scene; scene.eevee.taa_render_samples = 16
     orbits = [name for name in args.orbits if hand_dots is not None or 'handcontact' not in name]
-    modes = [m for m in ('rgb', 'ghost', 'points', 'hand_points', 'mesh_contact', 'hand_handcontact')
-             if any(m in PASSES[name] for name in orbits)]
+    modes = [m for m in ('rgb', 'mesh', 'hand', 'ghost', 'points', 'hand_points', 'points_on_mesh',
+                         'hand_points_on_hand') if any(m in PASSES[name] for name in orbits)]
     for mode in modes:
+        scene.render.engine = 'CYCLES' if mode in CYCLES else 'BLENDER_EEVEE_NEXT'
         for obj in objects:
-            obj.hide_render = mode in ('points', 'hand_points', 'hand_handcontact'); obj.data.materials.clear()
+            obj.hide_render = mode in ('points', 'hand_points', 'hand', 'hand_points_on_hand')
+            obj.data.materials.clear()
             for m in original[obj.name]:
-                obj.data.materials.append(object_ghost if mode == 'ghost' else m)
+                obj.data.materials.append({'ghost': object_ghost, 'points_on_mesh': holdout}.get(mode, m))
         for obj, _ in hand:
-            obj.data.materials[0] = hand_mat if mode in ('rgb', 'hand_handcontact') else hand_ghost
-            obj.hide_render = mode in ('points', 'hand_points', 'mesh_contact')
-        dots.hide_render = mode not in ('points', 'mesh_contact')
+            obj.data.materials[0] = {'rgb': hand_mat, 'hand': hand_mat, 'hand_points_on_hand': holdout}.get(mode, hand_ghost)
+            obj.hide_render = mode in ('points', 'hand_points', 'mesh', 'points_on_mesh')
+        dots.hide_render = mode not in ('points', 'points_on_mesh')
         if hand_dots is not None:
-            hand_dots.hide_render = mode not in ('hand_points', 'hand_handcontact')
+            hand_dots.hide_render = mode not in ('hand_points', 'hand_points_on_hand')
         destination = args.output / mode; destination.mkdir(exist_ok=True)
         for index in range(0, args.frames, args.every):
             camera.matrix_world = Matrix(poses[index].tolist())

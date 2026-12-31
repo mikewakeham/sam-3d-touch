@@ -17,8 +17,8 @@ from evaluation.make_orbit import save_frames
 
 # Frame folders each orbit is made from (as in render_grasp_orbit.py): one folder, or a base with a dot overlay.
 PASSES = {'input_mesh_hand_textured': ['rgb'], 'input_mesh_hand_contact': ['ghost', 'points'],
-          'input_mesh_hand_handcontact': ['ghost', 'hand_points'], 'input_mesh_contact': ['mesh_contact'],
-          'input_hand_handcontact': ['hand_handcontact']}
+          'input_mesh_hand_handcontact': ['ghost', 'hand_points'], 'input_mesh_contact': ['mesh', 'points_on_mesh'],
+          'input_hand_handcontact': ['hand', 'hand_points_on_hand']}
 RENDER_KEYS = ('resolution', 'samples', 'frames', 'every', 'points', 'fps', 'gif_fps')
 
 
