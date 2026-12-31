@@ -71,7 +71,9 @@ class Model(torch.nn.Module):
             )
             for block in generator.reverse_fn.backbone.blocks:
                 source = block.cross_attn["shape"]
-                block.cross_attn["shape"] = DecoupledCrossAttention(source).train(source.training)
+                block.cross_attn["shape"] = DecoupledCrossAttention(
+                    source, gated=conditioner.gated
+                ).train(source.training)
 
     def tokens(self, conditioner_input):
         tokens = self.conditioner(conditioner_input)
@@ -88,7 +90,7 @@ class Model(torch.nn.Module):
 
 
 def load_init(model, path):
-    """Copy the pointmap checkpoint's trained weights. Anything it does not cover must belong to the conditioner."""
+    """Load visual weights, leaving the hand encoder and optional gates freshly initialized."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     state = checkpoint["model"]
     parameters = {name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad}
@@ -108,7 +110,8 @@ def load_init(model, path):
                     raise ValueError("--init requires a pointmap-only checkpoint with visual KV weights")
                 state[name] = state[visual]
     fresh = [name for name in parameters if name not in state]
-    outside = [name for name in fresh if not name.startswith("conditioner.")]
+    outside = [name for name in fresh if not name.startswith("conditioner.")
+               and not (model.conditioner.gated and name.endswith(".cross_attn.shape.touch_gate"))]
     if outside:
         raise ValueError(f"{len(outside)} trained weights outside the conditioner are missing from the checkpoint, "
                          f"e.g. {outside[:3]}")
@@ -124,6 +127,8 @@ def describe_conditioner(args, conditioner, width):
                   no_visual=args.no_visual, data_options=conditioner.data_options)
     if conditioner.decoupled:
         config["touch_fusion"] = "decoupled"
+    if conditioner.gated:
+        config["touch_gate"] = dict(activation="tanh", init=0.0, per_layer=True)
     if isinstance(conditioner, Joints):
         config.update(frame=conditioner.frame, bands=conditioner.basis.shape[1] // 3,
                       bodies=MANO_JOINT_BODIES, fingertips=MANO_FINGERTIPS,
@@ -237,7 +242,7 @@ def main():
             print("initialized from pretrained SAM 3D")
         else:
             print(f"initialized from {args.init} (step {step_offset}): {loaded} weights from the checkpoint, "
-                  f"{fresh} fresh (conditioner)")
+                  f"{fresh} freshly initialized weights")
         print(f"visual tokens disabled: {args.no_visual}, conditioner class: {type(conditioner).__name__}")
         print(f"train views: {len(train_loader.dataset)}; val views: {len(val_loader.dataset)}; "
               f"global batch size: {args.batch_size * world_size}")
@@ -247,6 +252,9 @@ def main():
     def log(metrics):
         # global_step continues from the init checkpoint so charts line up with it; step counts this run only.
         metrics = {"global_step": step + step_offset, "step": step, **metrics}
+        if conditioner.gated and "loss/train" in metrics:
+            gates = torch.stack([block.cross_attn["shape"].touch_gate.detach() for block in pipeline.backbone.blocks])
+            metrics["gates/abs_per_layer"] = gates.tanh().abs().tolist()
         with open(args.output_dir / "metrics.jsonl", "a") as file:
             file.write(json.dumps(metrics) + "\n")
         # Keep the full diagnostic record local and publish only the dashboard metrics.

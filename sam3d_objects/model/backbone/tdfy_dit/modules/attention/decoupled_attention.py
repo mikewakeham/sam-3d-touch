@@ -9,7 +9,7 @@ from .modules import MultiHeadAttention
 
 
 class DecoupledCrossAttention(nn.Module):
-    def __init__(self, source: MultiHeadAttention):
+    def __init__(self, source: MultiHeadAttention, *, gated=False):
         super().__init__()
         # Keep pretrained parameter names and initialize the independent touch
         # projection only after the visual checkpoint has been loaded.
@@ -18,6 +18,7 @@ class DecoupledCrossAttention(nn.Module):
         self.to_kv = source.to_kv
         self.to_out = source.to_out
         self.to_kv_touch = deepcopy(source.to_kv)
+        self.touch_gate = nn.Parameter(torch.zeros((), device=source.to_kv.weight.device)) if gated else None
         self.qk_rms_norm = source.qk_rms_norm
         if self.qk_rms_norm:
             self.q_rms_norm = source.q_rms_norm
@@ -42,6 +43,8 @@ class DecoupledCrossAttention(nn.Module):
         h = self._attend(q, self.to_kv(context[:, :split]))
         if touch_count:
             touch = self._attend(q, self.to_kv_touch(context[:, split:]))
+            if self.touch_gate is not None:
+                touch = touch * self.touch_gate.tanh().to(touch.dtype)
             if self.record_rms:
                 self.branch_rms = torch.stack([
                     branch.detach().float().square().mean().sqrt() for branch in (h, touch)

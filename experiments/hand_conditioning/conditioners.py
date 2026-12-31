@@ -13,6 +13,7 @@ class Conditioner(nn.Module):
     """
     data_options = {"include_touch": False}
     decoupled = False
+    gated = False
     raw_contact = False
     needs_pointmap_tokens = False
 
@@ -168,6 +169,11 @@ class DecoupledSelfJoints(JointTransformer):
         super().__init__(output_dim, use_self=True, use_cross=False)
 
 
+class GatedDecoupledSelfJoints(DecoupledSelfJoints):
+    """Learn a separate residual gate for each shape block."""
+    gated = True
+
+
 def visible_box(inputs):
     """Centre and scale of the VecSetX unit box around each view's visible object pixels (normalized pointmap)."""
     from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
@@ -189,6 +195,7 @@ CONDITIONERS = {
     "joints_pointmap_decoupled": DecoupledJoints,
     "joints_pointmap_self": lambda dim: JointTransformer(dim, use_self=True, use_cross=False),
     "joints_pointmap_self_decoupled": DecoupledSelfJoints,
+    "joints_pointmap_self_decoupled_gated": GatedDecoupledSelfJoints,
     "joints_pointmap_cross": lambda dim: JointTransformer(dim, use_self=False, use_cross=True),
     "joints_pointmap_both": lambda dim: JointTransformer(dim, use_self=True, use_cross=True),
     "joints_vecsetx": lambda output_dim: Joints(output_dim, "vecsetx"),
