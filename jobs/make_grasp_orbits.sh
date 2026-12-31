@@ -44,5 +44,5 @@ export PYTHONUNBUFFERED=1
 
 /n/holylabs/qianqian_lab/Lab/mwakeham/.conda/envs/sam3d-objects/bin/python -m data_generation.general.make_grasp_orbit \
   --all-samples \
-  --max-samples 10 \
+  --max-samples 25 \
   --blender /n/holylabs/qianqian_lab/Lab/mwakeham/blender/blender-4.5.9-linux-x64/blender "$@"
