@@ -19,7 +19,9 @@ from torch.nn.parallel import DistributedDataParallel
 import train
 from dataloader import load_data_config
 from experiments.hand_conditioning import diagnostics
-from experiments.hand_conditioning.conditioners import CONDITIONERS, ContactOnly, Joints, JointTransformer
+from experiments.hand_conditioning.conditioners import (
+    CONDITIONERS, ContactOnly, Joints, JointTransformer, SwiGLUDecoupledSelfJoints,
+)
 from experiments.hand_conditioning.data import MANO_FINGERTIPS, MANO_JOINT_BODIES, build_loader, prepare
 
 
@@ -129,6 +131,8 @@ def describe_conditioner(args, conditioner, width):
         config["touch_fusion"] = "decoupled"
     if conditioner.gated:
         config["touch_gate"] = dict(activation="tanh", init=0.0, per_layer=True)
+    if isinstance(conditioner, SwiGLUDecoupledSelfJoints):
+        config["output_projection"] = dict(activation="SwiGLU", hidden_dim=conditioner.output_projection.w1.out_features)
     if isinstance(conditioner, Joints):
         config.update(frame=conditioner.frame, bands=conditioner.basis.shape[1] // 3,
                       bodies=MANO_JOINT_BODIES, fingertips=MANO_FINGERTIPS,

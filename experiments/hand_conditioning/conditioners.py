@@ -174,6 +174,18 @@ class GatedDecoupledSelfJoints(DecoupledSelfJoints):
     gated = True
 
 
+class SwiGLUDecoupledSelfJoints(DecoupledSelfJoints):
+    """Project each normalized joint token once before decoupled shape attention."""
+
+    def __init__(self, output_dim):
+        super().__init__(output_dim)
+        from sam3d_objects.model.layers.llama3.ff import FeedForward
+        self.output_projection = FeedForward(dim=output_dim, hidden_dim=4 * output_dim, output_dim=output_dim)
+
+    def forward(self, x):
+        return self.output_projection(super().forward(x))
+
+
 def visible_box(inputs):
     """Centre and scale of the VecSetX unit box around each view's visible object pixels (normalized pointmap)."""
     from sam3d_objects.model.backbone.dit.embedder.touch import TouchEncoder
@@ -196,6 +208,7 @@ CONDITIONERS = {
     "joints_pointmap_self": lambda dim: JointTransformer(dim, use_self=True, use_cross=False),
     "joints_pointmap_self_decoupled": DecoupledSelfJoints,
     "joints_pointmap_self_decoupled_gated": GatedDecoupledSelfJoints,
+    "joints_pointmap_self_decoupled_swiglu": SwiGLUDecoupledSelfJoints,
     "joints_pointmap_cross": lambda dim: JointTransformer(dim, use_self=False, use_cross=True),
     "joints_pointmap_both": lambda dim: JointTransformer(dim, use_self=True, use_cross=True),
     "joints_vecsetx": lambda output_dim: Joints(output_dim, "vecsetx"),
